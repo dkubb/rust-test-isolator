@@ -589,7 +589,11 @@ impl Default for ExecutionMode {
 /// and mutation.
 #[inline]
 #[must_use]
-pub fn run(reference: Option<&str>, root: Result<PathBuf, String>, tools: &Verification) -> Value {
+pub fn run(
+    reference: Option<&str>,
+    root: Result<PathBuf, String>,
+    tools: &Verification,
+) -> RunReport {
     verify(&Request::Diff(reference), root, tools)
 }
 
@@ -599,7 +603,11 @@ pub fn run(reference: Option<&str>, root: Result<PathBuf, String>, tools: &Verif
 /// test-only mode, call [`verify_with_options`] directly.
 #[inline]
 #[must_use]
-pub fn verify(request: &Request<'_>, root: Result<PathBuf, String>, tools: &Verification) -> Value {
+pub fn verify(
+    request: &Request<'_>,
+    root: Result<PathBuf, String>,
+    tools: &Verification,
+) -> RunReport {
     verify_with_options(
         request,
         ExecutionMode::MutationOnly { jobs: None },
@@ -616,7 +624,7 @@ pub fn verify_with_options(
     mode: ExecutionMode,
     root: Result<PathBuf, String>,
     tools: &Verification,
-) -> Value {
+) -> RunReport {
     let mut report = RunReport::for_request(request);
     if let Err(error) = root
         .map_err(DriverError::CheckoutRoot)
@@ -638,8 +646,7 @@ pub fn verify_with_options(
             report.record_incomplete(message);
         }
     }
-    serde_json::to_value(report)
-        .unwrap_or_else(|err| json!({"status": "incomplete", "error": err.to_string()}))
+    report
 }
 
 /// Read Cargo's configured targets before admitting a run.
@@ -2764,15 +2771,13 @@ mod tests {
     mod verify_with_options {
         #![expect(
             clippy::expect_used,
-            clippy::indexing_slicing,
-            reason = "test assertions construct valid fixture selectors and inspect named keys on report objects"
+            reason = "test assertions construct valid fixture selectors"
         )]
         use super::super::{
-            ExecutionMode, FunctionSelector, FunctionSelectors, Request, Verification,
-            verify_with_options,
+            ExecutionMode, FunctionSelector, FunctionSelectors, Request, ScopeFunctionRequest,
+            ScopeRequest, Status, Verification, verify_with_options,
         };
         use crate::execution::ExecutionError;
-        use serde_json::json;
         use std::io;
 
         #[test]
@@ -2792,8 +2797,8 @@ mod tests {
                 Err("missing repo".to_owned()),
                 &tools,
             );
-            assert_eq!(all_rep["status"], "incomplete");
-            assert_eq!(all_rep["scope_request"]["kind"], "all-functions");
+            assert_eq!(all_rep.status, Status::Incomplete);
+            assert_eq!(all_rep.scope_request, Some(ScopeRequest::AllFunctions));
 
             let diff_rep = verify_with_options(
                 &Request::Diff(Some("HEAD")),
@@ -2801,7 +2806,7 @@ mod tests {
                 Err("missing repo".to_owned()),
                 &tools,
             );
-            assert_eq!(diff_rep["selection"], "HEAD");
+            assert_eq!(diff_rep.selection, "HEAD");
 
             let fn_rep = verify_with_options(
                 &Request::Functions(FunctionSelectors::single(
@@ -2811,10 +2816,13 @@ mod tests {
                 Err("missing repo".to_owned()),
                 &tools,
             );
-            assert_eq!(fn_rep["selection"], "demo in src/lib.rs");
+            assert_eq!(fn_rep.selection, "demo in src/lib.rs");
             assert_eq!(
-                fn_rep["scope_request"],
-                json!({"kind": "function", "file": "src/lib.rs", "function": "demo"})
+                fn_rep.scope_request,
+                Some(ScopeRequest::Function {
+                    file: "src/lib.rs".to_owned(),
+                    function: "demo".to_owned(),
+                })
             );
 
             let mut batch = FunctionSelectors::single(
@@ -2830,17 +2838,22 @@ mod tests {
                 &tools,
             );
             assert_eq!(
-                batch_rep["selection"],
+                batch_rep.selection,
                 "alpha::run in src/alpha.rs, beta in src/lib.rs"
             );
             assert_eq!(
-                batch_rep["scope_request"],
-                json!({
-                    "kind": "functions",
-                    "functions": [
-                        {"file": "src/alpha.rs", "function": "alpha::run"},
-                        {"file": "src/lib.rs", "function": "beta"}
-                    ]
+                batch_rep.scope_request,
+                Some(ScopeRequest::Functions {
+                    functions: vec![
+                        ScopeFunctionRequest {
+                            file: "src/alpha.rs".to_owned(),
+                            function: "alpha::run".to_owned(),
+                        },
+                        ScopeFunctionRequest {
+                            file: "src/lib.rs".to_owned(),
+                            function: "beta".to_owned(),
+                        },
+                    ],
                 })
             );
         }
@@ -3294,12 +3307,8 @@ mod tests {
         }
 
         #[test]
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "test assertions inspect named keys on the JSON report object"
-        )]
         fn rejects_non_utf8_before_rust_source_in_scope() -> TestResult {
-            use super::super::run;
+            use super::super::{Status, run};
 
             let (_temp, root) = arrange_git_repo(
                 DEFAULT_MANIFEST,
@@ -3311,21 +3320,18 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report["status"] == "incomplete"
-                    && report["error"]
-                        .as_str()
+                report.status == Status::Incomplete
+                    && report
+                        .error
+                        .as_deref()
                         .is_some_and(|msg| msg.contains("invalid UTF-8")),
-                format!("expected invalid UTF-8 error, got {report}"),
+                format!("expected invalid UTF-8 error, got {report:?}"),
             )
         }
 
         #[test]
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "test assertions inspect named keys on the JSON report object"
-        )]
         fn rejects_invalid_verus_metadata_when_qualifying_declarations() -> TestResult {
-            use super::super::run;
+            use super::super::{Status, run};
 
             let manifest = concat!(
                 "[package]\nname = \"trial\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
@@ -3347,11 +3353,12 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report["status"] == "incomplete"
-                    && report["error"]
-                        .as_str()
+                report.status == Status::Incomplete
+                    && report
+                        .error
+                        .as_deref()
                         .is_some_and(|msg| msg.contains("verify")),
-                format!("expected invalid Verus metadata error, got {report}"),
+                format!("expected invalid Verus metadata error, got {report:?}"),
             )
         }
 
@@ -3782,10 +3789,6 @@ mod tests {
         }
 
         #[test]
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "test assertions inspect named keys on the JSON report object"
-        )]
         fn allows_deleting_inline_orphan_while_owner_suites_remain() -> TestResult {
             use super::super::run;
 
@@ -3801,20 +3804,16 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report["status"] == "passed"
-                    && report["scope"] == json!([])
-                    && report["foundation_checks"] == json!(["cargo check"]),
-                format!("expected passed foundation-only report, got {report}"),
+                report.status == super::super::Status::Passed
+                    && report.scope.is_empty()
+                    && report.foundation_checks == ["cargo check"],
+                format!("expected passed foundation-only report, got {report:?}"),
             )
         }
 
         #[test]
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "test assertions inspect named keys on the JSON report object"
-        )]
         fn allows_deleting_entire_inline_orphaned_test_module() -> TestResult {
-            use super::super::run;
+            use super::super::{Status, run};
 
             let before = b"pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests { mod orphan { struct Fixture; #[test] fn stale() {} } }\n";
             let after = b"pub fn alpha() -> u8 { 1 }\n";
@@ -3828,20 +3827,16 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report["status"] == "passed"
-                    && report["scope"] == json!([])
-                    && report["foundation_checks"] == json!(["cargo check"]),
-                format!("expected passed foundation-only report, got {report}"),
+                report.status == Status::Passed
+                    && report.scope.is_empty()
+                    && report.foundation_checks == ["cargo check"],
+                format!("expected passed foundation-only report, got {report:?}"),
             )
         }
 
         #[test]
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "test assertions inspect named keys on the JSON report object"
-        )]
         fn allows_deleting_sole_inline_orphan_leaving_empty_test_container() -> TestResult {
-            use super::super::run;
+            use super::super::{Status, run};
 
             let before = b"pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests { mod orphan { #[test] fn stale() {} } }\n";
             let after = b"pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests {}\n";
@@ -3855,20 +3850,16 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report["status"] == "passed"
-                    && report["scope"] == json!([])
-                    && report["foundation_checks"] == json!(["cargo check"]),
-                format!("expected passed report leaving empty mod tests, got {report}"),
+                report.status == Status::Passed
+                    && report.scope.is_empty()
+                    && report.foundation_checks == ["cargo check"],
+                format!("expected passed report leaving empty mod tests, got {report:?}"),
             )
         }
 
         #[test]
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "test assertions inspect named keys on the JSON report object"
-        )]
         fn allows_deleting_nested_inline_orphan_container() -> TestResult {
-            use super::super::run;
+            use super::super::{Status, run};
 
             let before = b"pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests { mod alpha { #[test] fn ok() {} } mod orphan { mod child { #[test] fn stale() {} } } }\n";
             let after = b"pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests { mod alpha { #[test] fn ok() {} } }\n";
@@ -3882,18 +3873,14 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report["status"] == "passed" && report["scope"] == json!([]),
-                format!("expected passed report on nested orphan delete, got {report}"),
+                report.status == Status::Passed && report.scope.is_empty(),
+                format!("expected passed report on nested orphan delete, got {report:?}"),
             )
         }
 
         #[test]
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "test assertions inspect named keys on the JSON report object"
-        )]
         fn allows_deleting_root_direct_orphan_test_module_without_public_owners() -> TestResult {
-            use super::super::run;
+            use super::super::{Status, run};
 
             let before =
                 b"fn helper() -> u8 { 1 }\n#[cfg(test)] mod tests { #[test] fn stale() {} }\n";
@@ -3908,18 +3895,14 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report["status"] == "passed" && report["scope"] == json!([]),
-                format!("expected passed report on root direct orphan delete, got {report}"),
+                report.status == Status::Passed && report.scope.is_empty(),
+                format!("expected passed report on root direct orphan delete, got {report:?}"),
             )
         }
 
         #[test]
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "test assertions inspect named keys on the JSON report object"
-        )]
         fn allows_deleting_inline_orphan_across_shebang_nested_and_verus_modules() -> TestResult {
-            use super::super::run;
+            use super::super::{Status, run};
 
             let before = b"#!/usr/bin/env rust\nmod ext;\nmod inner { pub fn beta() -> u8 { 1 } #[cfg(test)] mod tests { mod beta { #[test] fn ok() {} } mod orphan { #[test] fn stale() {} } } }\n::vstd::prelude::verus! { pub fn verified() -> u8 { 2 } #[cfg(test)] mod tests { mod verified { #[test] fn ok() {} } mod orphan { #[test] fn stale() {} } } }\n";
             let after = b"#!/usr/bin/env rust\nmod ext;\nmod inner { pub fn beta() -> u8 { 1 } #[cfg(test)] mod tests { mod beta { #[test] fn ok() {} } } }\n::vstd::prelude::verus! { pub fn verified() -> u8 { 2 } #[cfg(test)] mod tests { mod verified { #[test] fn ok() {} } } }\n";
@@ -3936,18 +3919,14 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report["status"] == "passed" && report["scope"] == json!([]),
-                format!("expected passed report across nested/verus modules, got {report}"),
+                report.status == Status::Passed && report.scope.is_empty(),
+                format!("expected passed report across nested/verus modules, got {report:?}"),
             )
         }
 
         #[test]
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "test assertions inspect named keys on the JSON report object"
-        )]
         fn allows_deleting_orphan_with_fixture_struct_from_external_test_file() -> TestResult {
-            use super::super::run;
+            use super::super::{Status, run};
 
             let lib = b"pub mod inner;\n";
             let inner = b"pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests;\n";
@@ -3967,20 +3946,16 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report["status"] == "passed"
-                    && report["scope"] == json!([])
-                    && report["foundation_checks"] == json!(["cargo check"]),
-                format!("expected passed external orphan delete report, got {report}"),
+                report.status == Status::Passed
+                    && report.scope.is_empty()
+                    && report.foundation_checks == ["cargo check"],
+                format!("expected passed external orphan delete report, got {report:?}"),
             )
         }
 
         #[test]
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "test assertions inspect named keys on the JSON report object"
-        )]
         fn allows_deleting_sole_orphan_from_external_test_file_leaving_empty_file() -> TestResult {
-            use super::super::run;
+            use super::super::{Status, run};
 
             let lib = b"pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests;\n";
             let before_tests = b"mod orphan { struct Fixture; #[test] fn stale() {} }\n";
@@ -3994,21 +3969,17 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report["status"] == "passed"
-                    && report["scope"] == json!([])
-                    && report["foundation_checks"] == json!(["cargo check"]),
-                format!("expected passed report emptying external tests.rs, got {report}"),
+                report.status == Status::Passed
+                    && report.scope.is_empty()
+                    && report.foundation_checks == ["cargo check"],
+                format!("expected passed report emptying external tests.rs, got {report:?}"),
             )
         }
 
         #[test]
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "test assertions inspect named keys on the JSON report object"
-        )]
         fn rejects_emptying_direct_orphan_in_external_test_file_without_public_owners() -> TestResult
         {
-            use super::super::run;
+            use super::super::{Status, run};
 
             let lib = b"fn helper() -> u8 { 1 }\n#[cfg(test)] mod tests;\n";
             let before_tests = b"#[test] fn stale() {}\n";
@@ -4022,21 +3993,18 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report["status"] == "incomplete"
-                    && report["error"]
-                        .as_str()
+                report.status == Status::Incomplete
+                    && report
+                        .error
+                        .as_deref()
                         .is_some_and(|msg| msg.contains("has no public owner")),
-                format!("expected retained direct external orphan rejection, got {report}"),
+                format!("expected retained direct external orphan rejection, got {report:?}"),
             )
         }
 
         #[test]
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "test assertions inspect named keys on the JSON report object"
-        )]
         fn rejects_deleting_orphan_above_line_macro_const() -> TestResult {
-            use super::super::run;
+            use super::super::{Status, run};
 
             let before = b"#[cfg(test)] mod tests { mod orphan { #[test] fn stale() {} } }\npub const LIMIT: u32 = line!();\npub fn alpha() -> u32 { LIMIT }\n";
             let after = b"pub const LIMIT: u32 = line!();\npub fn alpha() -> u32 { LIMIT }\n";
@@ -4050,21 +4018,17 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report["status"] == "incomplete"
-                    && report["error"].as_str().is_some_and(|msg| {
+                report.status == Status::Incomplete
+                    && report.error.as_deref().is_some_and(|msg| {
                         msg.contains("unsupported changed declaration") && msg.contains("mod tests")
                     }),
-                format!("expected line!() guard rejection, got {report}"),
+                format!("expected line!() guard rejection, got {report:?}"),
             )
         }
 
         #[test]
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "test assertions inspect named keys on the JSON report object"
-        )]
         fn rejects_deleting_orphan_with_column_macro_const() -> TestResult {
-            use super::super::run;
+            use super::super::{Status, run};
 
             let before = b"#[cfg(test)] mod tests { mod orphan { #[test] fn stale() {} } }\npub const COL: u32 = { column!() };\npub fn alpha() -> u32 { COL }\n";
             let after = b"pub const COL: u32 = { column!() };\npub fn alpha() -> u32 { COL }\n";
@@ -4078,21 +4042,17 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report["status"] == "incomplete"
-                    && report["error"].as_str().is_some_and(|msg| {
+                report.status == Status::Incomplete
+                    && report.error.as_deref().is_some_and(|msg| {
                         msg.contains("unsupported changed declaration") && msg.contains("mod tests")
                     }),
-                format!("expected column!() guard rejection, got {report}"),
+                format!("expected column!() guard rejection, got {report:?}"),
             )
         }
 
         #[test]
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "test assertions inspect named keys on the JSON report object"
-        )]
         fn rejects_reordering_const_past_function_alongside_orphan_deletion() -> TestResult {
-            use super::super::run;
+            use super::super::{Status, run};
 
             let before = b"pub const LIMIT: u32 = 1;\npub fn alpha() -> u32 { LIMIT }\n#[cfg(test)] mod tests { mod orphan { #[test] fn stale() {} } }\n";
             let after = b"pub fn alpha() -> u32 { LIMIT }\npub const LIMIT: u32 = 1;\n";
@@ -4106,22 +4066,18 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report["status"] == "incomplete"
-                    && report["error"].as_str().is_some_and(|msg| {
+                report.status == Status::Incomplete
+                    && report.error.as_deref().is_some_and(|msg| {
                         msg.contains("unsupported changed declaration")
                             && msg.contains("reordered declarations")
                     }),
-                format!("expected production item reorder rejection, got {report}"),
+                format!("expected production item reorder rejection, got {report:?}"),
             )
         }
 
         #[test]
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "test assertions inspect named keys on the JSON report object"
-        )]
         fn rejects_reordering_surviving_inline_suites_alongside_orphan_deletion() -> TestResult {
-            use super::super::run;
+            use super::super::{Status, run};
 
             let before = b"pub fn alpha() -> u8 { 1 }\npub fn beta() -> u8 { 2 }\n#[cfg(test)] mod tests { mod alpha { #[test] fn a() {} } mod beta { #[test] fn b() {} } mod orphan { #[test] fn stale() {} } }\n";
             let after = b"pub fn alpha() -> u8 { 1 }\npub fn beta() -> u8 { 2 }\n#[cfg(test)] mod tests { mod beta { #[test] fn b() {} } mod alpha { #[test] fn a() {} } }\n";
@@ -4135,21 +4091,17 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report["status"] == "incomplete"
-                    && report["error"].as_str().is_some_and(|msg| {
+                report.status == Status::Incomplete
+                    && report.error.as_deref().is_some_and(|msg| {
                         msg.contains("unsupported changed declaration") && msg.contains("mod tests")
                     }),
-                format!("expected surviving inline suite reorder rejection, got {report}"),
+                format!("expected surviving inline suite reorder rejection, got {report:?}"),
             )
         }
 
         #[test]
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "test assertions inspect named keys on the JSON report object"
-        )]
         fn rejects_reordering_surviving_external_suites_alongside_orphan_deletion() -> TestResult {
-            use super::super::run;
+            use super::super::{Status, run};
 
             let lib =
                 b"pub fn alpha() -> u8 { 1 }\npub fn beta() -> u8 { 2 }\n#[cfg(test)] mod tests;\n";
@@ -4165,22 +4117,18 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report["status"] == "incomplete"
-                    && report["error"].as_str().is_some_and(|msg| {
+                report.status == Status::Incomplete
+                    && report.error.as_deref().is_some_and(|msg| {
                         msg.contains("unsupported changed declaration")
                             && msg.contains("reordered declarations")
                     }),
-                format!("expected surviving external suite reorder rejection, got {report}"),
+                format!("expected surviving external suite reorder rejection, got {report:?}"),
             )
         }
 
         #[test]
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "test assertions inspect named keys on the JSON report object"
-        )]
         fn rejects_editing_cfg_test_excluded_module_alongside_orphan_deletion() -> TestResult {
-            use super::super::run;
+            use super::super::{Status, run};
 
             let before = b"pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod plat { #[cfg(test)] mod tests { mod orphan { #[test] fn real() {} } } }\n#[cfg(test)] mod tests { mod orphan { #[test] fn stale() {} } }\n";
             let after = b"pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod plat { #[cfg(test)] mod tests {} }\n";
@@ -4194,22 +4142,18 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report["status"] == "incomplete"
-                    && report["error"].as_str().is_some_and(|msg| {
+                report.status == Status::Incomplete
+                    && report.error.as_deref().is_some_and(|msg| {
                         msg.contains("unsupported changed declaration") && msg.contains("mod plat")
                     }),
-                format!("expected cfg(test) excluded module rejection, got {report}"),
+                format!("expected cfg(test) excluded module rejection, got {report:?}"),
             )
         }
 
         #[test]
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "test assertions inspect named keys on the JSON report object"
-        )]
         fn rejects_editing_inactive_feature_excluded_module_alongside_orphan_deletion() -> TestResult
         {
-            use super::super::run;
+            use super::super::{Status, run};
 
             let before = b"pub fn alpha() -> u8 { 1 }\n#[cfg(not(feature = \"extra\"))] mod off { #[cfg(test)] mod tests { mod orphan { #[test] fn keep() {} } } }\n#[cfg(test)] mod tests { mod orphan { #[test] fn stale() {} } }\n";
             let after = b"pub fn alpha() -> u8 { 1 }\n#[cfg(not(feature = \"extra\"))] mod off { #[cfg(test)] mod tests {} }\n";
@@ -4223,22 +4167,18 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report["status"] == "incomplete"
-                    && report["error"].as_str().is_some_and(|msg| {
+                report.status == Status::Incomplete
+                    && report.error.as_deref().is_some_and(|msg| {
                         msg.contains("unsupported changed declaration") && msg.contains("mod off")
                     }),
-                format!("expected inactive-feature excluded module rejection, got {report}"),
+                format!("expected inactive-feature excluded module rejection, got {report:?}"),
             )
         }
 
         #[test]
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "test assertions inspect named keys on the JSON report object"
-        )]
         fn rejects_deleting_orphan_inside_non_verus_macro_alongside_orphan_deletion() -> TestResult
         {
-            use super::super::run;
+            use super::super::{Status, run};
 
             let before = b"macro_rules! opaque_macro { ($($tt:tt)*) => {}; }\npub fn alpha() -> u8 { 1 }\nopaque_macro! { #[cfg(test)] mod tests { mod orphan { #[test] fn hidden() {} } } }\n#[cfg(test)] mod tests { mod orphan { #[test] fn stale() {} } }\n";
             let after = b"macro_rules! opaque_macro { ($($tt:tt)*) => {}; }\npub fn alpha() -> u8 { 1 }\nopaque_macro! {}\n";
@@ -4252,12 +4192,12 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report["status"] == "incomplete"
-                    && report["error"].as_str().is_some_and(|msg| {
+                report.status == Status::Incomplete
+                    && report.error.as_deref().is_some_and(|msg| {
                         msg.contains("unsupported changed declaration")
                             && msg.contains("opaque_macro")
                     }),
-                format!("expected non-Verus macro edit rejection, got {report}"),
+                format!("expected non-Verus macro edit rejection, got {report:?}"),
             )
         }
 
@@ -4574,10 +4514,6 @@ mod tests {
         }
 
         #[test]
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "test assertions inspect named keys on the JSON report object"
-        )]
         fn rejects_emptying_retained_orphan_container_with_child_suite_inline() -> TestResult {
             use super::super::run;
 
@@ -4593,21 +4529,18 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report["status"] == "incomplete"
-                    && report["error"]
-                        .as_str()
+                report.status == super::super::Status::Incomplete
+                    && report
+                        .error
+                        .as_deref()
                         .is_some_and(|msg| msg.contains("tests::orphan")),
-                format!("expected retained inline orphan container rejection, got {report}"),
+                format!("expected retained inline orphan container rejection, got {report:?}"),
             )
         }
 
         #[test]
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "test assertions inspect named keys on the JSON report object"
-        )]
         fn rejects_emptying_retained_orphan_container_with_child_suite_external() -> TestResult {
-            use super::super::run;
+            use super::super::{Status, run};
 
             let lib = b"pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests;\n";
             let before_tests =
@@ -4623,21 +4556,18 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report["status"] == "incomplete"
-                    && report["error"]
-                        .as_str()
+                report.status == Status::Incomplete
+                    && report
+                        .error
+                        .as_deref()
                         .is_some_and(|msg| msg.contains("tests::orphan")),
-                format!("expected retained external orphan container rejection, got {report}"),
+                format!("expected retained external orphan container rejection, got {report:?}"),
             )
         }
 
         #[test]
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "test assertions inspect named keys on the JSON report object"
-        )]
         fn rejects_reordering_inline_test_modules_without_orphan_deletion() -> TestResult {
-            use super::super::run;
+            use super::super::{Status, run};
 
             let before = b"pub fn alpha() -> u8 { 1 }\npub fn beta() -> u8 { 2 }\n#[cfg(test)] mod tests { mod alpha { #[test] fn a() {} } mod beta { #[test] fn b() {} } }\n";
             let after = b"pub fn alpha() -> u8 { 1 }\npub fn beta() -> u8 { 2 }\n#[cfg(test)] mod tests { mod beta { #[test] fn b() {} } mod alpha { #[test] fn a() {} } }\n";
@@ -4651,21 +4581,17 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report["status"] == "incomplete"
-                    && report["error"].as_str().is_some_and(|msg| {
+                report.status == Status::Incomplete
+                    && report.error.as_deref().is_some_and(|msg| {
                         msg.contains("unsupported changed declaration") && msg.contains("mod tests")
                     }),
-                format!("expected non-orphan reorder rejection, got {report}"),
+                format!("expected non-orphan reorder rejection, got {report:?}"),
             )
         }
 
         #[test]
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "test assertions inspect named keys on the JSON report object"
-        )]
         fn rejects_adding_new_orphan_test_module() -> TestResult {
-            use super::super::run;
+            use super::super::{Status, run};
 
             let before = b"pub fn alpha() -> u8 { 1 }\n";
             let after =
@@ -4680,21 +4606,18 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report["status"] == "incomplete"
-                    && report["error"]
-                        .as_str()
+                report.status == Status::Incomplete
+                    && report
+                        .error
+                        .as_deref()
                         .is_some_and(|msg| msg.contains("has no public owner")),
-                format!("expected orphan owner error, got {report}"),
+                format!("expected orphan owner error, got {report:?}"),
             )
         }
 
         #[test]
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "test assertions inspect named keys on the JSON report object"
-        )]
         fn rejects_unsupported_declaration_edit_alongside_orphan_deletion() -> TestResult {
-            use super::super::run;
+            use super::super::{Status, run};
 
             let before = b"const LIMIT: u8 = 1;\npub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests { mod orphan { #[test] fn stale() {} } }\n";
             let after = b"const LIMIT: u8 = 2;\npub fn alpha() -> u8 { 1 }\n";
@@ -4708,24 +4631,20 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report["status"] == "incomplete"
-                    && report["error"].as_str().is_some_and(|msg| {
+                report.status == Status::Incomplete
+                    && report.error.as_deref().is_some_and(|msg| {
                         msg.contains("unsupported changed declaration")
                             && msg.contains("const LIMIT")
                             && !msg.contains("mod tests")
                     }),
-                format!("expected unsupported declaration error, got {report}"),
+                format!("expected unsupported declaration error, got {report:?}"),
             )
         }
 
         #[test]
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "test assertions inspect named keys on the JSON report object"
-        )]
         fn selects_owner_when_adding_direct_item_to_external_test_file_alongside_orphan_deletion()
         -> TestResult {
-            use super::super::run;
+            use super::super::{Status, run};
 
             let lib = b"pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests;\n";
             let before_tests =
@@ -4741,11 +4660,12 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report["status"] == "incomplete"
-                    && report["scope"]
-                        .as_array()
-                        .is_some_and(|rows| rows.len() == 1 && rows[0]["function"] == "alpha"),
-                format!("expected external direct item to select alpha, got {report}"),
+                report.status == Status::Incomplete
+                    && matches!(
+                        report.scope.as_slice(),
+                        [only] if only.function.as_inner() == "alpha"
+                    ),
+                format!("expected external direct item to select alpha, got {report:?}"),
             )
         }
 
@@ -5350,8 +5270,7 @@ mod proptests {
     mod verify_with_options {
         #![expect(
             clippy::expect_used,
-            clippy::indexing_slicing,
-            reason = "test assertions construct valid fixture selectors and inspect named keys on report objects"
+            reason = "test assertions construct valid fixture selectors"
         )]
         use super::super::{
             ExecutionMode, FunctionSelector, FunctionSelectors, Request, Verification,
@@ -5389,9 +5308,9 @@ mod proptests {
                     (false, true) => ExecutionMode::MutationOnly { jobs: None },
                 };
                 let all_rep = verify_with_options(&Request::AllFunctions, mode, Err("no repo".to_owned()), &tools);
-                prop_assert_eq!(&all_rep["scope_request"]["kind"], "all-functions");
+                prop_assert_eq!(all_rep.scope_request, Some(super::super::ScopeRequest::AllFunctions));
                 let diff_rep = verify_with_options(&Request::Diff(Some(&name)), mode, Err("no repo".to_owned()), &tools);
-                prop_assert_eq!(&diff_rep["selection"], name.as_str());
+                prop_assert_eq!(diff_rep.selection.as_str(), name.as_str());
                 let fn_rep = verify_with_options(
                     &Request::Functions(FunctionSelectors::single(
                         FunctionSelector::try_new("src/lib.rs", &name).expect("valid selector"),
@@ -5400,8 +5319,13 @@ mod proptests {
                     Err("no repo".to_owned()),
                     &tools,
                 );
-                prop_assert_eq!(&fn_rep["scope_request"]["kind"], "function");
-                prop_assert_eq!(&fn_rep["scope_request"]["function"], name.as_str());
+                prop_assert_eq!(
+                    fn_rep.scope_request,
+                    Some(super::super::ScopeRequest::Function {
+                        file: "src/lib.rs".to_owned(),
+                        function: name.clone(),
+                    })
+                );
 
                 let mut multi = FunctionSelectors::single(
                     FunctionSelector::try_new("src/b.rs", &other).expect("valid selector"),
@@ -5416,16 +5340,13 @@ mod proptests {
                     Err("no repo".to_owned()),
                     &tools,
                 );
-                prop_assert_eq!(&multi_rep["scope_request"]["kind"], "functions");
-                prop_assert_eq!(
-                    multi_rep["scope_request"]["functions"].as_array().map(Vec::len),
-                    Some(2)
+                let has_two = matches!(
+                    &multi_rep.scope_request,
+                    Some(super::super::ScopeRequest::Functions { functions }) if functions.len() == 2
                 );
+                prop_assert!(has_two);
                 let expected_selection = format!("{name} in src/a.rs, {other} in src/b.rs");
-                prop_assert_eq!(
-                    multi_rep["selection"].as_str(),
-                    Some(expected_selection.as_str())
-                );
+                prop_assert_eq!(multi_rep.selection, expected_selection);
             }
         }
 

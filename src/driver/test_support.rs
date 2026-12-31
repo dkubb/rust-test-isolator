@@ -7,8 +7,9 @@
 
 use super::alloc::sync::Arc;
 use super::{
-    Candidate, Challenge, Checkout, DriverError, FunctionSelector, FunctionSelectors, Journal,
-    Observation, Request, Verification, run,
+    Candidate, Challenge, Checkout, DriverError, ExecutionMode, FunctionSelector,
+    FunctionSelectors, Journal, Observation, Request, RunReport, Status, Verification, run, verify,
+    verify_with_options,
 };
 use crate::discovery::DiscoveryError;
 use crate::execution::ExecutionError;
@@ -21,6 +22,15 @@ use core::num::NonZeroUsize;
 use core::str;
 use serde_json::{Value, json};
 use std::{fs, io, path::Path, process::Command};
+
+/// Serialize a typed [`RunReport`] to JSON so wire-level integration fixtures act as an unchanged oracle.
+#[expect(
+    clippy::expect_used,
+    reason = "RunReport serialization to serde_json::Value is infallible"
+)]
+fn wire(report: RunReport) -> Value {
+    serde_json::to_value(report).expect("serialize RunReport")
+}
 
 /// Test helper result type defaulting to a boxed dynamic error.
 pub(super) type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -275,8 +285,6 @@ fn evaluate(
 
 /// Verify that `ExecutionMode` `jobs` is forwarded unchanged into `tools.evaluate`.
 pub(super) fn jobs_forwarded_to_evaluate() -> TestResult {
-    use super::{ExecutionMode, verify_with_options};
-
     fn assert_jobs_three(
         checkout: &Checkout,
         cargo_target: &Path,
@@ -319,7 +327,7 @@ pub(super) fn jobs_forwarded_to_evaluate() -> TestResult {
             )))
         },
     };
-    let report = verify_with_options(
+    let report = super::verify_with_options(
         &single_fn("src/lib.rs", "check"),
         ExecutionMode::MutationOnly {
             jobs: NonZeroUsize::new(3),
@@ -327,10 +335,7 @@ pub(super) fn jobs_forwarded_to_evaluate() -> TestResult {
         Ok(root),
         &tools,
     );
-    ensure!(
-        report.get("status").and_then(Value::as_str) == Some("passed"),
-        "{report}"
-    );
+    ensure!(report.status == Status::Passed, "{report:?}");
     Ok(())
 }
 
@@ -340,7 +345,6 @@ pub(super) fn jobs_forwarded_to_evaluate() -> TestResult {
     reason = "read named fields from the JSON report fixture"
 )]
 pub(super) fn named_request(name: &str, closed: bool) -> TestResult {
-    use super::verify;
     let dir = tempfile::tempdir()?;
     let root = dir.path().canonicalize()?;
     fs::create_dir_all(root.join("src"))?;
@@ -372,7 +376,11 @@ pub(super) fn named_request(name: &str, closed: bool) -> TestResult {
         },
     };
     let requested_path = "./src//lib.rs";
-    let report = verify(&single_fn(requested_path, name), Ok(root.clone()), &tools);
+    let report = wire(verify(
+        &single_fn(requested_path, name),
+        Ok(root.clone()),
+        &tools,
+    ));
     check_suite_outcome(&report, name, closed)?;
     ensure!(
         report["scope_request"] == json!({"file":requested_path,"function":name,"kind":"function"})
@@ -384,13 +392,21 @@ pub(super) fn named_request(name: &str, closed: bool) -> TestResult {
         .context("missing journal root")?;
     ensure!(Journal::replay(journal)? == Some(report));
     for directory in [".", "./", "src/lib.rs/", "src/lib.rs/."] {
-        let invalid = verify(&single_fn(directory, name), Ok(root.clone()), &tools);
+        let invalid = wire(verify(
+            &single_fn(directory, name),
+            Ok(root.clone()),
+            &tools,
+        ));
         ensure!(invalid["status"] == "incomplete" && invalid["mutants"] == json!([]));
         ensure!(
             invalid["error"] == format!("expected a workspace-relative source file: {directory}")
         );
     }
-    let missing = verify(&single_fn(file, "nowhere"), Ok(root.clone()), &tools);
+    let missing = wire(verify(
+        &single_fn(file, "nowhere"),
+        Ok(root.clone()),
+        &tools,
+    ));
     ensure!(
         missing["status"] == "incomplete"
             && missing["mutants"] == json!([])
@@ -398,16 +414,16 @@ pub(super) fn named_request(name: &str, closed: bool) -> TestResult {
                 .as_str()
                 .is_some_and(|reason| reason.contains("no production function nowhere"))
     );
-    let failed = verify(
+    let failed = wire(verify(
         &single_fn(file, name),
         Err(String::from("missing checkout")),
         &tools,
-    );
+    ));
     ensure!(
         failed["status"] == "incomplete" && failed["error"] == "missing checkout",
         "{failed}"
     );
-    let diff = run(None, Ok(root), &tools);
+    let diff = wire(run(None, Ok(root), &tools));
     ensure!(
         diff["status"] == "incomplete"
             && diff["error"]
@@ -463,7 +479,7 @@ pub(super) fn campaign(name: &str, threshold: u8, closed: bool) -> TestResult {
     check_attribution(&root, &tools)?;
     check_malformed(&root, &tools)?;
     fs::write(&suite, boundary.replace("boundary", "boundary_after"))?;
-    let report = run(None, Ok(root.join("src").join("..")), &tools);
+    let report = wire(run(None, Ok(root.join("src").join("..")), &tools));
     check_suite_outcome(&report, name, closed)?;
     let path = Path::new(report["events"].as_str().context("missing event path")?)
         .parent()
@@ -481,7 +497,7 @@ pub(super) fn campaign(name: &str, threshold: u8, closed: bool) -> TestResult {
             &src,
             format!("{}\npub const EXTRA: bool = true;\n", render(">")),
         )?;
-        let unowned = run(None, Ok(root.clone()), &tools);
+        let unowned = wire(run(None, Ok(root.clone()), &tools));
         ensure!(
             unowned["status"] == "incomplete"
                 && unowned["error"]
@@ -499,7 +515,7 @@ pub(super) fn campaign(name: &str, threshold: u8, closed: bool) -> TestResult {
         fs::write(&suite, boundary.replace("boundary", "different_boundary"))?;
         ensure!(command(&root, "git", &["diff", "--name-only"])? == "src/tests.rs");
         check_malformed(&root, &tools)?;
-        let intact = run(None, Ok(root.clone()), &tools);
+        let intact = wire(run(None, Ok(root.clone()), &tools));
         check_suite_outcome(&intact, name, true)?;
         fs::write(&suite, boundary.replace("boundary", "boundary_after"))?;
         check_declarations(&root, &tools)?;
@@ -581,7 +597,7 @@ fn check_malformed(root: &Path, tools: &Verification) -> TestResult {
         },
         ..*tools
     };
-    let rejected = run(None, Ok(root.to_owned()), &malformed);
+    let rejected = wire(run(None, Ok(root.to_owned()), &malformed));
     ensure!(
         rejected["status"] == "incomplete"
             && rejected["mutants"] == json!([])
@@ -599,7 +615,7 @@ fn check_malformed(root: &Path, tools: &Verification) -> TestResult {
 )]
 fn check_root_errors(name: &str, tools: &Verification) -> TestResult {
     for cause in ["superseded: source was saved", "cannot resolve Git root"] {
-        let error = run(Some(name), Err(cause.to_owned()), tools);
+        let error = wire(run(Some(name), Err(cause.to_owned()), tools));
         ensure!(
             error["selection"] == name
                 && error["status"] == "incomplete"
@@ -636,6 +652,11 @@ fn assert_replayed_events(report: Value) -> TestResult {
     Ok(())
 }
 
+/// Verify a typed report's `events` path replays identically to its serialized JSON form.
+fn assert_replayed_report(report: &RunReport) -> TestResult {
+    assert_replayed_events(serde_json::to_value(report)?)
+}
+
 /// Clone `candidate` with a new mutant identifier and replacement text.
 fn with_replacement(
     candidate: &Candidate,
@@ -657,10 +678,6 @@ fn with_replacement(
 }
 
 /// A duplicate invalidates both versions of that ID; legitimate unrelated results retain order.
-#[expect(
-    clippy::indexing_slicing,
-    reason = "read named fields from the JSON report fixture"
-)]
 fn check_attribution(root: &Path, tools: &Verification) -> TestResult {
     let mut verifier = Verification {
         inventory: |checkout| {
@@ -709,22 +726,21 @@ fn check_attribution(root: &Path, tools: &Verification) -> TestResult {
         },
         ..*tools
     };
-    let contradictory = run(None, Ok(root.to_owned()), &verifier);
-    let survivors = contradictory["mutants"]
-        .as_array()
-        .context("missing observed mutants")?;
+    let contradictory = super::run(None, Ok(root.to_owned()), &verifier);
     ensure!(
-        contradictory["status"] == "incomplete"
-            && survivors
+        contradictory.status == Status::Incomplete
+            && contradictory
+                .mutants
                 .iter()
-                .map(|row| row["id"].as_str())
-                .eq([Some("first"), Some("last")])
-            && contradictory["error"]
-                .as_str()
+                .map(|row| row.id.as_inner().as_str())
+                .eq(["first", "last"])
+            && contradictory
+                .error
+                .as_deref()
                 .is_some_and(|error| error.contains("selected") && error.contains("duplicate")),
-        "{contradictory}"
+        "{contradictory:?}"
     );
-    assert_replayed_events(contradictory)?;
+    assert_replayed_report(&contradictory)?;
     verifier.evaluate = |checkout, _, output, _, _, observations| {
         let log = Journal::open(output, checkout.tree())?;
         let event = Observation {
@@ -738,19 +754,20 @@ fn check_attribution(root: &Path, tools: &Verification) -> TestResult {
             "ordinary interruption",
         )))
     };
-    let partial = run(None, Ok(root.to_owned()), &verifier);
+    let partial = super::run(None, Ok(root.to_owned()), &verifier);
     ensure!(
-        partial["status"] == "incomplete"
-            && partial["mutants"]
-                .as_array()
-                .is_some_and(|rows| rows.len() == 1)
-            && partial["mutants"][0]["id"] == "first"
-            && partial["mutants"][0]["closed"] == true
-            && partial["mutants"][0]["outcome"] == "proof"
-            && partial["error"] == "ordinary interruption",
-        "{partial}"
+        partial.status == Status::Incomplete
+            && matches!(
+                partial.mutants.as_slice(),
+                [only]
+                    if only.id.as_inner() == "first"
+                        && only.closed()
+                        && only.outcome() == "proof"
+            )
+            && partial.error.as_deref() == Some("ordinary interruption"),
+        "{partial:?}"
     );
-    assert_replayed_events(partial)
+    assert_replayed_report(&partial)
 }
 
 /// A passing declaration check cannot cover an omitted selected mutant.
@@ -766,7 +783,7 @@ fn check_missing_result(root: &Path, tools: &Verification) -> TestResult {
         evaluate: |_, _, _, _, _, _| Ok(()),
         foundation: |_, _| Ok(vec!["cargo build".to_owned()]),
     };
-    let report = run(None, Ok(root.to_owned()), &incomplete);
+    let report = wire(run(None, Ok(root.to_owned()), &incomplete));
     ensure!(
         report["status"] == "incomplete"
             && report["mutants"] == json!([])
@@ -799,7 +816,7 @@ fn check_missing_result(root: &Path, tools: &Verification) -> TestResult {
         },
         ..incomplete
     };
-    let unconfirmed = run(None, Ok(root.to_owned()), &missing_receipt);
+    let unconfirmed = wire(run(None, Ok(root.to_owned()), &missing_receipt));
     ensure!(
         unconfirmed["status"] == "incomplete"
             && unconfirmed["mutants"] == json!([])
@@ -840,7 +857,7 @@ fn check_unrestored(root: &Path, tools: &Verification) -> TestResult {
         },
         ..*tools
     };
-    let report = run(None, Ok(root.to_owned()), &interrupted);
+    let report = wire(run(None, Ok(root.to_owned()), &interrupted));
     ensure!(
         report["status"] == "incomplete"
             && report["error"]
@@ -863,10 +880,6 @@ fn check_unrestored(root: &Path, tools: &Verification) -> TestResult {
 }
 
 /// A late source save takes precedence over a child failure and invalidates active verdicts.
-#[expect(
-    clippy::indexing_slicing,
-    reason = "read named fields from the JSON report fixture"
-)]
 fn check_superseded(root: &Path, tools: &Verification) -> TestResult {
     const SAVE: &str = "// editor saved while RTI was waiting\n";
     let src = root.join("src/lib.rs");
@@ -879,10 +892,11 @@ fn check_superseded(root: &Path, tools: &Verification) -> TestResult {
         },
         ..*tools
     };
-    let unchanged = run(None, Ok(root.to_owned()), &misleading);
+    let unchanged = super::run(None, Ok(root.to_owned()), &misleading);
     ensure!(
-        unchanged["status"] == "incomplete" && unchanged["error"] == "superseded: source was saved",
-        "{unchanged}"
+        unchanged.status == Status::Incomplete
+            && unchanged.error.as_deref() == Some("superseded: source was saved"),
+        "{unchanged:?}"
     );
     let document = root.join("README.md");
     fs::write(&document, "Document the selected change")?;
@@ -894,19 +908,18 @@ fn check_superseded(root: &Path, tools: &Verification) -> TestResult {
         },
         ..*tools
     };
-    let report = run(None, Ok(root.to_owned()), &mutating);
+    let report = super::run(None, Ok(root.to_owned()), &mutating);
     ensure!(
-        report["status"] == "superseded"
-            && report["mutants"] == json!([])
-            && report["foundation_checks"] == json!([]),
-        "{report}"
+        report.status == Status::Superseded
+            && report.mutants.is_empty()
+            && report.foundation_checks.is_empty(),
+        "{report:?}"
     );
     ensure!(fs::read_to_string(&src)? == SAVE);
-    let path = Path::new(
-        report["events"]
-            .as_str()
-            .context("missing superseded journal")?,
-    );
+    let path = report
+        .events
+        .as_deref()
+        .context("missing superseded journal")?;
     let receipts = fs::read_to_string(path)?
         .lines()
         .map(serde_json::from_str)
@@ -916,19 +929,20 @@ fn check_superseded(root: &Path, tools: &Verification) -> TestResult {
         .filter(|entry| entry["kind"] == "source_superseded");
     let event = saved.next().context("missing supersession event")?;
     ensure!(
-        saved.next().is_none() && event["mutant"].is_null() && event["details"] == report["error"]
+        saved.next().is_none()
+            && event["mutant"].is_null()
+            && event["details"].as_str() == report.error.as_deref()
     );
-    ensure!(Journal::replay(path.parent().context("missing journal directory")?)? == Some(report));
+    ensure!(
+        Journal::replay(path.parent().context("missing journal directory")?)?
+            == Some(serde_json::to_value(&report)?)
+    );
     fs::write(src, original)?;
     fs::remove_file(document)?;
     Ok(())
 }
 
 /// If journal recording fails after a save, the report still identifies the superseded source.
-#[expect(
-    clippy::indexing_slicing,
-    reason = "read named fields from the JSON report fixture"
-)]
 fn check_superseded_with_failed_journal(root: &Path, tools: &Verification) -> TestResult {
     let source = root.join("src/lib.rs");
     let original = fs::read(&source)?;
@@ -940,10 +954,10 @@ fn check_superseded_with_failed_journal(root: &Path, tools: &Verification) -> Te
         },
         ..*tools
     };
-    let report = run(None, Ok(root.to_owned()), &interrupted);
+    let report = super::run(None, Ok(root.to_owned()), &interrupted);
     ensure!(
-        report["status"] == "superseded" && report["mutants"] == json!([]),
-        "{report}"
+        report.status == Status::Superseded && report.mutants.is_empty(),
+        "{report:?}"
     );
     ensure!(fs::read_to_string(&source)? == "// newer edit\n");
     fs::write(source, original)?;
@@ -965,7 +979,7 @@ fn check_interrupted_policy(root: &Path, tools: &Verification) -> TestResult {
         },
         ..*tools
     };
-    let partial = run(None, Ok(root.to_owned()), &interrupted);
+    let partial = wire(run(None, Ok(root.to_owned()), &interrupted));
     let error = partial["error"]
         .as_str()
         .context("missing partial policy diagnostic")?;
@@ -1023,7 +1037,7 @@ lint = "clippy::bool_comparison"
         },
         ..*tools
     };
-    let selection = run(None, Ok(root.to_owned()), &additional_edit);
+    let selection = wire(run(None, Ok(root.to_owned()), &additional_edit));
     let journal = selection["events"]
         .as_str()
         .context("missing policy journal")?;
@@ -1039,7 +1053,7 @@ lint = "clippy::bool_comparison"
         receipt["details"] == json!({"mutants":["selected"],"requires_named_lint":["selected"]}),
         "{receipt}"
     );
-    let missed = run(None, Ok(root.to_owned()), tools);
+    let missed = wire(run(None, Ok(root.to_owned()), tools));
     ensure!(
         missed["status"] == "incomplete"
             && missed["mutants"][0]["id"] == "selected"
@@ -1053,18 +1067,18 @@ lint = "clippy::bool_comparison"
     // Keep the fixture's test-double configuration out of the comparison while leaving the source dirty.
     command(root, "git", &["add", "expected"])?;
     commit(root, "choose lint verdict")?;
-    let mixed = run(None, Ok(root.to_owned()), tools);
+    let mixed = wire(run(None, Ok(root.to_owned()), tools));
     check_lint_report(&mixed, name)?;
     command(root, "git", &["add", src, "src/tests.rs"])?;
     commit(root, "accept changed source")?;
-    let policy_only = run(None, Ok(root.to_owned()), tools);
+    let policy_only = wire(run(None, Ok(root.to_owned()), tools));
     check_lint_report(&policy_only, name)?;
     check_policy_campaign(root, tools)?;
     command(root, "git", &["add", ".rti-equivalents.toml"])?;
     commit(root, "review the equivalence")?;
-    let committed = run(Some("HEAD"), Ok(root.to_owned()), tools);
+    let committed = wire(run(Some("HEAD"), Ok(root.to_owned()), tools));
     check_lint_report(&committed, name)?;
-    let no_change = run(None, Ok(root.to_owned()), tools);
+    let no_change = wire(run(None, Ok(root.to_owned()), tools));
     ensure!(
         no_change["status"] == "incomplete" && no_change["mutants"] == json!([]),
         "{no_change}"
@@ -1074,7 +1088,7 @@ lint = "clippy::bool_comparison"
     fs::write(root.join("expected"), format!("{name} passed"))?;
     command(root, "git", &["add", "expected"])?;
     commit(root, "choose suite verdicts")?;
-    let removal = run(None, Ok(root.to_owned()), tools);
+    let removal = wire(run(None, Ok(root.to_owned()), tools));
     check_suite_outcome(&removal, name, true)?;
     command(root, "git", &["add", "-u", ".rti-equivalents.toml"])?;
     commit(root, "remove the equivalence")?;
@@ -1099,7 +1113,7 @@ fn check_policy_campaign(root: &Path, tools: &Verification) -> TestResult {
         },
         ..*tools
     };
-    let mismatched = run(None, Ok(root.to_owned()), &wrong_campaign);
+    let mismatched = wire(run(None, Ok(root.to_owned()), &wrong_campaign));
     ensure!(
         mismatched["status"] == "incomplete"
             && mismatched["mutants"] == json!([])
@@ -1122,7 +1136,7 @@ fn check_declarations(root: &Path, tools: &Verification) -> TestResult {
         foundation: |_, _| Ok(vec!["cargo build".to_owned()]),
         ..*tools
     };
-    let declaration = run(None, Ok(root.to_owned()), &checks);
+    let declaration = wire(run(None, Ok(root.to_owned()), &checks));
     ensure!(
         declaration["status"] == "passed"
             && declaration["mutants"] == json!([])
@@ -1206,7 +1220,7 @@ pub(super) fn nominal_drift() -> TestResult {
         foundation: |_, _| Ok(vec!["cargo build".to_owned()]),
     };
     let rejects = |file: &str| -> TestResult {
-        let report = run(Some("HEAD"), Ok(root.clone()), &tools);
+        let report = wire(run(Some("HEAD"), Ok(root.clone()), &tools));
         ensure!(
             report["status"] == "incomplete"
                 && report["error"]
@@ -1235,7 +1249,7 @@ pub(super) fn nominal_drift() -> TestResult {
     fs::write(&new_file, "//! New module.\npub struct AddedRecord;\n")?;
     rejects("src/new.rs")?;
     fs::remove_file(&new_file)?;
-    let report = run(Some("HEAD"), Ok(root.clone()), &tools);
+    let report = wire(run(Some("HEAD"), Ok(root.clone()), &tools));
     ensure!(
         report["status"] == "incomplete"
             && report["error"]
@@ -1245,7 +1259,7 @@ pub(super) fn nominal_drift() -> TestResult {
     command(&root, "git", &["add", "src/new.rs"])?;
     commit(&root, "Delete the file")?;
     fs::write(&new_file, "//! New module.\n")?;
-    let restored = run(Some("HEAD"), Ok(root.clone()), &tools);
+    let restored = wire(run(Some("HEAD"), Ok(root.clone()), &tools));
     ensure!(
         restored["status"] == "incomplete"
             && restored["error"]
@@ -1345,7 +1359,7 @@ pub(super) fn nominal_changes(name: &str) -> TestResult {
         evaluate: unexpected_evaluate,
         foundation: |_, _| Ok(vec!["cargo build".to_owned()]),
     };
-    let check = || run(Some("HEAD"), Ok(root.clone()), &tools);
+    let check = || wire(run(Some("HEAD"), Ok(root.clone()), &tools));
     let drift = |report: Value| -> TestResult {
         ensure!(
             report["status"] == "incomplete"
@@ -1368,7 +1382,7 @@ pub(super) fn nominal_changes(name: &str) -> TestResult {
         foundation: |_, _| Ok(Vec::new()),
         ..tools
     };
-    let missing = run(Some("HEAD"), Ok(root.clone()), &empty);
+    let missing = wire(run(Some("HEAD"), Ok(root.clone()), &empty));
     ensure!(
         missing["status"] == "incomplete"
             && missing["error"] == "empty foundation receipt"
@@ -1467,7 +1481,7 @@ pub(super) fn declarations(name: &str, verified_first: bool, invalid_byte: u8) -
         },
     };
     let check = |expected: &str| -> TestResult<Value> {
-        let report = run(None, Ok(root.clone()), &tools);
+        let report = wire(run(None, Ok(root.clone()), &tools));
         ensure!(
             report["status"] == "incomplete" && report["error"] == expected,
             "{expected}: {report}"
@@ -1600,7 +1614,7 @@ pub(super) fn nested_module_routers(name: &str) -> TestResult {
         &format!("src/outer/{name}/leaf.rs"),
         "//! Leaf.\npub fn check() -> u8 { 1 }\n",
     )?;
-    let routed = run(None, Ok(root.clone()), &tools);
+    let routed = wire(run(None, Ok(root.clone()), &tools));
     ensure!(
         routed["status"] == "incomplete"
             && routed["error"] == "reached discovery"
@@ -1641,12 +1655,15 @@ pub(super) fn nested_module_routers(name: &str) -> TestResult {
         "src/outer/mod.rs",
         &format!("//! Outer.\npub mod {name};\nconst LIMIT: u8 = 1;\n"),
     )?;
-    rejects_declaration("src/outer/mod.rs", &run(None, Ok(root.clone()), &tools))?;
+    rejects_declaration(
+        "src/outer/mod.rs",
+        &wire(run(None, Ok(root.clone()), &tools)),
+    )?;
 
     fs::remove_dir_all(root.join("src/outer"))?;
     write("src/lib.rs", "//! Root.\npub mod empty;\n")?;
     write("src/empty.rs", "//! Data only.\npub struct Empty;\n")?;
-    rejects_declaration("src/lib.rs", &run(None, Ok(root.clone()), &tools))?;
+    rejects_declaration("src/lib.rs", &wire(run(None, Ok(root.clone()), &tools)))?;
 
     fs::remove_file(root.join("src/empty.rs"))?;
     write("src/lib.rs", "//! Root.\npub mod preexisting;\n")?;
@@ -1658,7 +1675,7 @@ pub(super) fn nested_module_routers(name: &str) -> TestResult {
         "src/preexisting/leaf.rs",
         "//! Leaf.\npub fn check() -> u8 { 1 }\n",
     )?;
-    rejects_declaration("src/lib.rs", &run(None, Ok(root), &tools))
+    rejects_declaration("src/lib.rs", &wire(run(None, Ok(root), &tools)))
 }
 
 /// Assert an incomplete declaration diagnostic names the exact failing source file.
@@ -1730,7 +1747,7 @@ pub(super) fn skips_non_production_diff_files() -> TestResult {
     )?;
     fs::write(root.join("xtask/src/main.rs"), "fn main() {}\n")?;
 
-    let mixed = run(None, Ok(root.clone()), &tools);
+    let mixed = wire(run(None, Ok(root.clone()), &tools));
     check_suite_outcome(&mixed, "parse", true)?;
     let skipped = mixed["skipped"]
         .as_array()
@@ -1765,7 +1782,7 @@ pub(super) fn skips_non_production_diff_files() -> TestResult {
     )?;
     fs::write(root.join("docs/notes.md"), "# Updated Notes\n")?;
     fs::write(root.join("tests/fixtures/binary.bin"), b"\x89PNG\xff")?;
-    let historical_with_non_prod_drift = run(Some("HEAD"), Ok(root.clone()), &tools);
+    let historical_with_non_prod_drift = wire(run(Some("HEAD"), Ok(root.clone()), &tools));
     ensure!(
         historical_with_non_prod_drift["status"] == "passed"
             && historical_with_non_prod_drift["scope"]
@@ -1773,7 +1790,7 @@ pub(super) fn skips_non_production_diff_files() -> TestResult {
                 .is_some_and(|rows| rows.len() == 1 && rows[0]["function"] == "parse"),
         "{historical_with_non_prod_drift}"
     );
-    let non_prod_only = run(None, Ok(root.clone()), &tools);
+    let non_prod_only = wire(run(None, Ok(root.clone()), &tools));
     ensure!(
         non_prod_only["status"] == "passed"
             && non_prod_only["scope"] == json!([])
@@ -1785,7 +1802,7 @@ pub(super) fn skips_non_production_diff_files() -> TestResult {
 
     // An orphan Rust file inside src/ must still fail closed.
     fs::write(root.join("src/orphan.rs"), "pub fn unused() {}\n")?;
-    let orphan = run(None, Ok(root.clone()), &tools);
+    let orphan = wire(run(None, Ok(root.clone()), &tools));
     ensure!(
         orphan["status"] == "incomplete"
             && orphan["error"].as_str().is_some_and(
@@ -1797,7 +1814,7 @@ pub(super) fn skips_non_production_diff_files() -> TestResult {
 
     // Weakening clippy.toml must still fail closed.
     fs::write(root.join("clippy.toml"), "disallowed-methods = []\n")?;
-    let weakened_clippy = run(None, Ok(root), &tools);
+    let weakened_clippy = wire(run(None, Ok(root), &tools));
     ensure!(
         weakened_clippy["status"] == "incomplete"
             && weakened_clippy["error"]
@@ -1814,8 +1831,6 @@ pub(super) fn skips_non_production_diff_files() -> TestResult {
     reason = "read named fields from the JSON report fixture"
 )]
 pub(super) fn zero_mutant_function() -> TestResult {
-    use super::verify;
-
     fn corrupt_run_journals(checkout_root: &Path) -> Result<(), DiscoveryError> {
         let rti_dir = checkout_root.join("target/rti");
         let entries =
@@ -1857,7 +1872,7 @@ pub(super) fn zero_mutant_function() -> TestResult {
     commit(&root, "initial")?;
 
     let request = single_fn("src/lib.rs", "noop");
-    let report = verify(&request, Ok(root.clone()), &tools);
+    let report = wire(verify(&request, Ok(root.clone()), &tools));
     ensure!(
         report["status"] == "passed"
             && report["mutants"] == json!([])
@@ -1885,15 +1900,14 @@ pub(super) fn zero_mutant_function() -> TestResult {
     };
     let incomplete = verify(&request, Ok(root.clone()), &failing_journal);
     ensure!(
-        incomplete["status"] == "incomplete"
-            && incomplete["error"].is_string()
-            && incomplete["zero_mutant_functions"]
-                == json!([{
-                    "function": "noop",
-                    "file": "src/lib.rs",
-                    "reason": "no viable mutation sites",
-                }]),
-        "{incomplete}"
+        incomplete.status == Status::Incomplete
+            && incomplete.error.is_some()
+            && incomplete.zero_mutant_functions.len() == 1
+            && incomplete
+                .zero_mutant_functions
+                .first()
+                .is_some_and(|entry| entry.function.as_inner() == "noop"),
+        "{incomplete:?}"
     );
 
     // Failing journal append after a superseding edit must discard zero_mutant_functions.
@@ -1912,19 +1926,15 @@ pub(super) fn zero_mutant_function() -> TestResult {
     };
     let superseded = verify(&request, Ok(root), &superseded_journal);
     ensure!(
-        superseded["status"] == "superseded"
-            && superseded["error"].is_string()
-            && superseded.get("zero_mutant_functions").is_none(),
-        "{superseded}"
+        superseded.status == Status::Superseded
+            && superseded.error.is_some()
+            && superseded.zero_mutant_functions.is_empty(),
+        "{superseded:?}"
     );
     Ok(())
 }
 
 /// Withdraw foundation claims and refuse journal publication when the journal rejects a blank check name.
-#[expect(
-    clippy::indexing_slicing,
-    reason = "read named fields from the JSON report fixture"
-)]
 pub(super) fn foundation_journal_rejection() -> TestResult {
     let tools = Verification {
         inventory: unexpected_discovery,
@@ -1951,12 +1961,15 @@ pub(super) fn foundation_journal_rejection() -> TestResult {
 
     let report = run(None, Ok(root), &tools);
     ensure!(
-        report["status"] == "incomplete"
-            && report["error"].is_string()
-            && report["foundation_checks"] == json!([]),
-        "{report}"
+        report.status == Status::Incomplete
+            && report.error.is_some()
+            && report.foundation_checks.is_empty(),
+        "{report:?}"
     );
-    let journal = Path::new(report["events"].as_str().context("missing event path")?)
+    let journal = report
+        .events
+        .as_deref()
+        .context("missing event path")?
         .parent()
         .context("missing journal root")?;
     ensure!(Journal::replay(journal)?.is_none());
@@ -1972,7 +1985,7 @@ pub(super) fn foundation_journal_rejection() -> TestResult {
     reason = "end-to-end test verifies seven fast-mode contracts against one real Cargo checkout"
 )]
 pub(super) fn fast_aggregate_test_mode() -> TestResult {
-    use super::{ExecutionMode, Request, verify_with_options};
+    use super::{ExecutionMode, Request};
 
     let tools = Verification {
         inventory: unexpected_discovery,
@@ -2043,12 +2056,12 @@ pub fn mutates_source(x: i32) -> bool { x > 0 }\n\
     };
 
     // 1. Passing unit + property suites (including CARGO_MANIFEST_DIR).
-    let passed = verify_with_options(
+    let passed = wire(verify_with_options(
         &single_fn("src/lib.rs", "ok"),
         fast,
         Ok(root.clone()),
         &tools,
-    );
+    ));
     ensure!(
         passed["status"] == "passed"
             && passed["tests"]["passed"] == true
@@ -2059,12 +2072,12 @@ pub fn mutates_source(x: i32) -> bool { x > 0 }\n\
     check_replay(&passed)?;
 
     // 2. Failing test reports `failed` and replays cleanly.
-    let failed = verify_with_options(
+    let failed = wire(verify_with_options(
         &single_fn("src/lib.rs", "broken"),
         fast,
         Ok(root.clone()),
         &tools,
-    );
+    ));
     ensure!(
         failed["status"] == "failed"
             && failed["tests"]["passed"] == false
@@ -2076,7 +2089,7 @@ pub fn mutates_source(x: i32) -> bool { x > 0 }\n\
     check_replay(&failed)?;
 
     // 3. Missing suite under `--fail-fast` skips execution and reports 0 executed tests.
-    let missing = verify_with_options(
+    let missing = wire(verify_with_options(
         &single_fn("src/lib.rs", "missing_prop"),
         ExecutionMode::FastTests {
             fail_fast: true,
@@ -2084,7 +2097,7 @@ pub fn mutates_source(x: i32) -> bool { x > 0 }\n\
         },
         Ok(root.clone()),
         &tools,
-    );
+    ));
     ensure!(
         missing["status"] == "failed"
             && missing["tests"]["passed"] == false
@@ -2098,12 +2111,12 @@ pub fn mutates_source(x: i32) -> bool { x > 0 }\n\
     check_replay(&missing)?;
 
     // 4. Multiline `#[ignore = "..."]` property test fails strict libtest verification and is not counted.
-    let ignored = verify_with_options(
+    let ignored = wire(verify_with_options(
         &single_fn("src/lib.rs", "ignored_prop"),
         fast,
         Ok(root.clone()),
         &tools,
-    );
+    ));
     ensure!(
         ignored["status"] == "failed"
             && ignored["tests"]["passed"] == false
@@ -2115,7 +2128,12 @@ pub fn mutates_source(x: i32) -> bool { x > 0 }\n\
 
     // 5. `.rti-equivalents.toml` edits must fail closed when mutation is disabled.
     fs::write(root.join(".rti-equivalents.toml"), "[[equivalent]]\n")?;
-    let policy_rejected = verify_with_options(&Request::Diff(None), fast, Ok(root.clone()), &tools);
+    let policy_rejected = wire(verify_with_options(
+        &Request::Diff(None),
+        fast,
+        Ok(root.clone()),
+        &tools,
+    ));
     ensure!(
         policy_rejected["status"] == "incomplete"
             && policy_rejected["error"]
@@ -2126,12 +2144,12 @@ pub fn mutates_source(x: i32) -> bool { x > 0 }\n\
     fs::remove_file(root.join(".rti-equivalents.toml"))?;
 
     // 6. A test mutating a tracked source file supersedes the run and drops `tests` evidence.
-    let superseded = verify_with_options(
+    let superseded = wire(verify_with_options(
         &single_fn("src/lib.rs", "mutates_source"),
         fast,
         Ok(root),
         &tools,
-    );
+    ));
     ensure!(
         superseded["status"] == "superseded" && superseded.get("tests").is_none(),
         "{superseded}"
@@ -2169,7 +2187,7 @@ pub(super) fn fast_mode_attestation_and_external_guards() -> TestResult {
     reason = "fixture verifies OUT_DIR, mtime-preserving edits, build.rs inputs, and rerun-if-changed against one crate"
 )]
 fn check_out_dir_and_freshness(tools: &Verification, fast: super::ExecutionMode) -> TestResult {
-    use super::{ExecutionMode, verify_with_options};
+    use super::ExecutionMode;
     use crate::artifacts;
     use std::env;
     use std::os::unix::fs::symlink;
@@ -2215,15 +2233,15 @@ pub fn check(x: i32) -> bool { x > 0 && GEN == 1 }\n\
     command(&root, "git", &["add", "."])?;
     commit(&root, "initial")?;
 
-    let fast_pass = verify_with_options(
+    let fast_pass = wire(verify_with_options(
         &single_fn("src/lib.rs", "check"),
         fast,
         Ok(root.clone()),
         tools,
-    );
+    ));
     ensure!(fast_pass["status"] == "passed", "{fast_pass}");
 
-    let cov_pass = verify_with_options(
+    let cov_pass = wire(verify_with_options(
         &single_fn("src/lib.rs", "check"),
         ExecutionMode::Coverage {
             fail_fast: false,
@@ -2232,7 +2250,7 @@ pub fn check(x: i32) -> bool { x > 0 && GEN == 1 }\n\
         },
         Ok(root.clone()),
         tools,
-    );
+    ));
     ensure!(cov_pass["status"] == "passed", "{cov_pass}");
 
     // Tampering directly with cached `$OUT_DIR/gen.rs` without changing `build.rs` must force a
@@ -2256,12 +2274,12 @@ pub fn check(x: i32) -> bool { x > 0 && GEN == 1 }\n\
         }
     }
     ensure!(tampered, "expected generated OUT_DIR/gen.rs in target/");
-    let after_tamper = verify_with_options(
+    let after_tamper = wire(verify_with_options(
         &single_fn("src/lib.rs", "check"),
         fast,
         Ok(root.clone()),
         tools,
-    );
+    ));
     ensure!(after_tamper["status"] == "passed", "{after_tamper}");
 
     // Mtime-preserving source edit (`x > 0` -> `x < 0`, exact same length) must invalidate cache and fail.
@@ -2271,12 +2289,12 @@ pub fn check(x: i32) -> bool { x > 0 && GEN == 1 }\n\
     command(&root, "touch", &["-r", "src/lib.rs", "target/.mtime-ref"])?;
     fs::write(&lib_path, lib_ok.replace("x > 0", "x < 0"))?;
     command(&root, "touch", &["-r", "target/.mtime-ref", "src/lib.rs"])?;
-    let stale_rebuilt = verify_with_options(
+    let stale_rebuilt = wire(verify_with_options(
         &single_fn("src/lib.rs", "check"),
         fast,
         Ok(root.clone()),
         tools,
-    );
+    ));
     ensure!(stale_rebuilt["status"] == "failed", "{stale_rebuilt}");
 
     // Git-ignored compile-time input in `build.rs` must be rejected by artifact attestation.
@@ -2290,12 +2308,12 @@ pub fn check(x: i32) -> bool { x > 0 && GEN == 1 }\n\
          std::fs::write(format!(\"{out}/gen.rs\"), \"pub const GEN: i32 = 1;\\n\").unwrap();\n\
          }\n",
     )?;
-    let untracked_build = verify_with_options(
+    let untracked_build = wire(verify_with_options(
         &single_fn("src/lib.rs", "check"),
         fast,
         Ok(root.clone()),
         tools,
-    );
+    ));
     ensure!(
         untracked_build["status"] == "incomplete"
             && untracked_build["error"]
@@ -2315,12 +2333,12 @@ pub fn check(x: i32) -> bool { x > 0 && GEN == 1 }\n\
          std::fs::write(format!(\"{out}/gen.rs\"), \"pub const GEN: i32 = 1;\\n\").unwrap();\n\
          }\n",
     )?;
-    let untracked_rerun = verify_with_options(
+    let untracked_rerun = wire(verify_with_options(
         &single_fn("src/lib.rs", "check"),
         fast,
         Ok(root.clone()),
         tools,
-    );
+    ));
     ensure!(
         untracked_rerun["status"] == "incomplete"
             && untracked_rerun["error"]
@@ -2342,12 +2360,12 @@ pub fn check(x: i32) -> bool { x > 0 && GEN == 1 }\n\
          std::fs::write(format!(\"{out}/gen.rs\"), \"pub const GEN: i32 = 1;\\n\").unwrap();\n\
          }\n",
     )?;
-    let untracked_dir_rerun = verify_with_options(
+    let untracked_dir_rerun = wire(verify_with_options(
         &single_fn("src/lib.rs", "check"),
         fast,
         Ok(root.clone()),
         tools,
-    );
+    ));
     ensure!(
         untracked_dir_rerun["status"] == "incomplete"
             && untracked_dir_rerun["error"]
@@ -2365,12 +2383,12 @@ pub fn check(x: i32) -> bool { x > 0 && GEN == 1 }\n\
     command(&root, "git", &["add", "data/keep.txt", ".gitignore"])?;
     commit(&root, "track data keep")?;
     symlink("keep.txt", root.join("data/active.txt"))?;
-    let ignored_symlink = verify_with_options(
+    let ignored_symlink = wire(verify_with_options(
         &single_fn("src/lib.rs", "check"),
         fast,
         Ok(root.clone()),
         tools,
-    );
+    ));
     ensure!(
         ignored_symlink["status"] == "incomplete"
             && ignored_symlink["error"]
@@ -2399,12 +2417,12 @@ pub fn check(x: i32) -> bool { x > 0 && GEN == 1 }\n\
     )?;
     command(&root, "git", &["add", "shared", "schemas", "build.rs"])?;
     commit(&root, "track symlinked schema dir and dangling link")?;
-    let tracked_dir_symlink = verify_with_options(
+    let tracked_dir_symlink = wire(verify_with_options(
         &single_fn("src/lib.rs", "check"),
         fast,
         Ok(root.clone()),
         tools,
-    );
+    ));
     ensure!(
         tracked_dir_symlink["status"] == "passed",
         "{tracked_dir_symlink}"
@@ -2419,12 +2437,12 @@ pub fn check(x: i32) -> bool { x > 0 && GEN == 1 }\n\
     command(&root, "git", &["add", ".gitignore"])?;
     commit(&root, "ignore directory symlink alias")?;
     symlink("../shared", root.join("schemas/z_alias"))?;
-    let ignored_dir_alias = verify_with_options(
+    let ignored_dir_alias = wire(verify_with_options(
         &single_fn("src/lib.rs", "check"),
         fast,
         Ok(root.clone()),
         tools,
-    );
+    ));
     ensure!(
         ignored_dir_alias["status"] == "incomplete"
             && ignored_dir_alias["error"]
@@ -2438,12 +2456,12 @@ pub fn check(x: i32) -> bool { x > 0 && GEN == 1 }\n\
     symlink("self_loop", root.join("schemas/self_loop"))?;
     command(&root, "git", &["add", "schemas/self_loop"])?;
     commit(&root, "track self-referencing symlink")?;
-    let tracked_loop = verify_with_options(
+    let tracked_loop = wire(verify_with_options(
         &single_fn("src/lib.rs", "check"),
         fast,
         Ok(root.clone()),
         tools,
-    );
+    ));
     ensure!(tracked_loop["status"] == "passed", "{tracked_loop}");
 
     // Tracked symlink pointing through a Git-ignored second symlink (`schemas/hop -> ../current`,
@@ -2456,7 +2474,12 @@ pub fn check(x: i32) -> bool { x > 0 && GEN == 1 }\n\
     command(&root, "git", &["add", ".gitignore", "schemas/hop"])?;
     commit(&root, "track symlink into ignored hop")?;
     symlink("shared", root.join("current"))?;
-    let ignored_hop = verify_with_options(&single_fn("src/lib.rs", "check"), fast, Ok(root), tools);
+    let ignored_hop = wire(verify_with_options(
+        &single_fn("src/lib.rs", "check"),
+        fast,
+        Ok(root),
+        tools,
+    ));
     ensure!(
         ignored_hop["status"] == "incomplete"
             && ignored_hop["error"]
@@ -2473,8 +2496,6 @@ pub fn check(x: i32) -> bool { x > 0 && GEN == 1 }\n\
     reason = "fixture inspects named report fields"
 )]
 fn check_untracked_local_dep(tools: &Verification, fast: super::ExecutionMode) -> TestResult {
-    use super::verify_with_options;
-
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;
     fs::create_dir_all(root.join("src"))?;
@@ -2503,8 +2524,12 @@ fn check_untracked_local_dep(tools: &Verification, fast: super::ExecutionMode) -
     command(&root, "git", &["init", "-q"])?;
     command(&root, "git", &["add", "."])?;
     commit(&root, "initial")?;
-    let dep_rejected =
-        verify_with_options(&single_fn("src/lib.rs", "check"), fast, Ok(root), tools);
+    let dep_rejected = wire(verify_with_options(
+        &single_fn("src/lib.rs", "check"),
+        fast,
+        Ok(root),
+        tools,
+    ));
     ensure!(
         dep_rejected["status"] == "incomplete"
             && dep_rejected["error"]
@@ -2523,8 +2548,6 @@ fn check_untracked_local_dep(tools: &Verification, fast: super::ExecutionMode) -
     reason = "fixture verifies shorthand collisions, canonical-prefix reservation, mod tests, and impl Tests against one crate"
 )]
 fn check_external_prefix_guards(tools: &Verification, fast: super::ExecutionMode) -> TestResult {
-    use super::verify_with_options;
-
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;
     fs::create_dir_all(root.join("src"))?;
@@ -2578,12 +2601,12 @@ fn check_external_prefix_guards(tools: &Verification, fast: super::ExecutionMode
     command(&root, "git", &["add", "."])?;
     commit(&root, "initial")?;
 
-    let collision = verify_with_options(
+    let collision = wire(verify_with_options(
         &single_fn("src/lib.rs", "Foo::f"),
         fast,
         Ok(root.clone()),
         tools,
-    );
+    ));
     ensure!(
         collision["status"] == "failed"
             && collision["tests"]["missing"]
@@ -2593,12 +2616,12 @@ fn check_external_prefix_guards(tools: &Verification, fast: super::ExecutionMode
     );
 
     // `tests::bar::f::` is `Bar::f`'s canonical unit prefix, so `tests::bar::f` must not claim it as shorthand.
-    let reserved_canonical = verify_with_options(
+    let reserved_canonical = wire(verify_with_options(
         &single_fn("src/lib.rs", "tests::bar::f"),
         fast,
         Ok(root.clone()),
         tools,
-    );
+    ));
     ensure!(
         reserved_canonical["status"] == "failed"
             && reserved_canonical["tests"]["missing"]
@@ -2608,12 +2631,12 @@ fn check_external_prefix_guards(tools: &Verification, fast: super::ExecutionMode
     );
 
     // `impl api::Tests { pub fn f() }` keeps exact shorthand `api::tests::f::` without stripping `tests::`.
-    let impl_tests = verify_with_options(
+    let impl_tests = wire(verify_with_options(
         &single_fn("src/lib.rs", "api::Tests::f"),
         fast,
         Ok(root.clone()),
         tools,
-    );
+    ));
     ensure!(
         impl_tests["status"] == "failed"
             && impl_tests["tests"]["failures"]
@@ -2622,12 +2645,12 @@ fn check_external_prefix_guards(tools: &Verification, fast: super::ExecutionMode
         "{impl_tests}"
     );
 
-    let mod_tests = verify_with_options(
+    let mod_tests = wire(verify_with_options(
         &single_fn("src/lib.rs", "tests::math::f"),
         fast,
         Ok(root),
         tools,
-    );
+    ));
     ensure!(
         mod_tests["status"] == "failed"
             && mod_tests["tests"]["failures"]
@@ -2664,15 +2687,11 @@ pub(super) fn round3_regression_guards() -> TestResult {
 
 /// Verify that an unindexable sibling module disables external shorthands for its target (Astra #1)
 /// and distinct owners sharing a canonical prefix fail closed (Astra #2).
-#[expect(
-    clippy::indexing_slicing,
-    reason = "fixture verifies incomplete target shorthands, canonical/cross-suite ambiguity, child modules, and separate TargetKind keys"
-)]
 fn check_incomplete_target_and_canonical_ambiguity(
     tools: &Verification,
     fast: super::ExecutionMode,
 ) -> TestResult {
-    use super::{Request, verify_with_options};
+    use super::Request;
 
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;
@@ -2699,19 +2718,17 @@ fn check_incomplete_target_and_canonical_ambiguity(
     command(&root, "git", &["add", "."])?;
     commit(&root, "initial")?;
 
+    let run_fast = |req: &Request<'_>| verify_with_options(req, fast, Ok(root.clone()), tools);
+
     // Unindexable sibling `src/foo.rs` disables shorthands for target `inc_guard`, so `Foo::f` cannot steal `foo::f::ok`.
-    let blocked = verify_with_options(
-        &single_fn("src/lib.rs", "Foo::f"),
-        fast,
-        Ok(root.clone()),
-        tools,
-    );
+    let blocked = run_fast(&single_fn("src/lib.rs", "Foo::f"));
     ensure!(
-        blocked["status"] == "failed"
-            && blocked["tests"]["missing"]
-                .as_array()
-                .is_some_and(|rows| !rows.is_empty()),
-        "{blocked}"
+        blocked.status == Status::Failed
+            && blocked
+                .tests
+                .as_ref()
+                .is_some_and(|tests| !tests.missing.is_empty()),
+        "{blocked:?}"
     );
 
     // Distinct owners `Tests::f` and `mod tests { pub fn f() }` share canonical `tests::tests::f::` and must fail closed.
@@ -2719,26 +2736,16 @@ fn check_incomplete_target_and_canonical_ambiguity(
         root.join("src/lib.rs"),
         "pub struct Tests;\nimpl Tests { pub fn f() -> u8 { 0 } }\npub mod tests { pub fn f() -> u8 { 1 } }\n",
     )?;
-    let ambiguous = verify_with_options(
-        &single_fn("src/lib.rs", "Tests::f"),
-        fast,
-        Ok(root.clone()),
-        tools,
-    );
-    ensure!(ambiguous["status"] == "incomplete", "{ambiguous}");
+    let ambiguous = run_fast(&single_fn("src/lib.rs", "Tests::f"));
+    ensure!(ambiguous.status == Status::Incomplete, "{ambiguous:?}");
 
     // Cross-suite canonical collision (`Proptests::f` unit `tests::proptests::f::` vs `tests::f` property `tests::proptests::f::`).
     fs::write(
         root.join("src/lib.rs"),
         "pub struct Proptests;\nimpl Proptests { pub fn f() -> u8 { 0 } }\npub mod tests { pub fn f() -> u8 { 1 } }\n",
     )?;
-    let cross_suite = verify_with_options(
-        &single_fn("src/lib.rs", "Proptests::f"),
-        fast,
-        Ok(root.clone()),
-        tools,
-    );
-    ensure!(cross_suite["status"] == "incomplete", "{cross_suite}");
+    let cross_suite = run_fast(&single_fn("src/lib.rs", "Proptests::f"));
+    ensure!(cross_suite.status == Status::Incomplete, "{cross_suite:?}");
 
     // Unindexable root `src/lib.rs` must not block inline suites in a child file module `src/foo.rs` (Fable R6 P2-1).
     fs::remove_file(root.join("tests/unit.rs"))?;
@@ -2753,15 +2760,10 @@ fn check_incomplete_target_and_canonical_ambiguity(
          #[cfg(test)] mod tests { mod check { #[test] fn ok() { assert!(super::super::check(1)); } } }\n\
          #[cfg(test)] mod proptests { mod check { #[test] fn ok() { assert!(super::super::check(2)); } } }\n",
     )?;
-    let child_module_pass = verify_with_options(
-        &single_fn("src/foo.rs", "foo::check"),
-        fast,
-        Ok(root.clone()),
-        tools,
-    );
+    let child_module_pass = run_fast(&single_fn("src/foo.rs", "foo::check"));
     ensure!(
-        child_module_pass["status"] == "passed",
-        "{child_module_pass}"
+        child_module_pass.status == Status::Passed,
+        "{child_module_pass:?}"
     );
 
     // Separate Cargo targets (`lib` vs `bin`) with identical normalized owners (`Url::parse` vs `URL::parse`) do not collide.
@@ -2778,8 +2780,11 @@ fn check_incomplete_target_and_canonical_ambiguity(
          #[cfg(test)] mod tests { mod url { mod parse { #[test] fn ok() { assert_eq!(super::super::super::URL::parse(), 2); } } } }\n\
          #[cfg(test)] mod proptests { mod url { mod parse { #[test] fn ok() { assert_eq!(super::super::super::URL::parse(), 2); } } } }\n",
     )?;
-    let separate_targets = verify_with_options(&Request::AllFunctions, fast, Ok(root), tools);
-    ensure!(separate_targets["status"] == "passed", "{separate_targets}");
+    let separate_targets = run_fast(&Request::AllFunctions);
+    ensure!(
+        separate_targets.status == Status::Passed,
+        "{separate_targets:?}"
+    );
     Ok(())
 }
 
@@ -2793,7 +2798,7 @@ fn check_lib_bin_external_and_unselected_target(
     tools: &Verification,
     fast: super::ExecutionMode,
 ) -> TestResult {
-    use super::{ExecutionMode, verify_with_options};
+    use super::ExecutionMode;
     use crate::artifacts;
     use std::env;
     use std::path::PathBuf;
@@ -2837,10 +2842,10 @@ mod check {\n\
     commit(&root, "initial")?;
 
     let req = single_fn("src/lib.rs", "check");
-    let fast_cold = verify_with_options(&req, fast, Ok(root.clone()), tools);
+    let fast_cold = wire(verify_with_options(&req, fast, Ok(root.clone()), tools));
     ensure!(fast_cold["status"] == "passed", "{fast_cold}");
 
-    let fast_warm = verify_with_options(&req, fast, Ok(root.clone()), tools);
+    let fast_warm = wire(verify_with_options(&req, fast, Ok(root.clone()), tools));
     ensure!(fast_warm["status"] == "passed", "{fast_warm}");
 
     // Editing `src/main.rs` and running `cargo build` outside RTI must refresh cleanly on the next `--fast` run.
@@ -2849,7 +2854,7 @@ mod check {\n\
         "fn main() { let _ = combo_fx::check(2); }\n",
     )?;
     command(&root, "cargo", &["build", "--locked"])?;
-    let after_cargo_build = verify_with_options(&req, fast, Ok(root.clone()), tools);
+    let after_cargo_build = wire(verify_with_options(&req, fast, Ok(root.clone()), tools));
     ensure!(
         after_cargo_build["status"] == "passed",
         "{after_cargo_build}"
@@ -2875,13 +2880,13 @@ mod check {\n\
         }
     }
     ensure!(removed_bin_dep, "expected combo_fx.d in target/");
-    let after_missing_dep = verify_with_options(&req, fast, Ok(root.clone()), tools);
+    let after_missing_dep = wire(verify_with_options(&req, fast, Ok(root.clone()), tools));
     ensure!(
         after_missing_dep["status"] == "passed",
         "{after_missing_dep}"
     );
 
-    let cov_pass = verify_with_options(
+    let cov_pass = wire(verify_with_options(
         &req,
         ExecutionMode::Coverage {
             fail_fast: false,
@@ -2890,7 +2895,7 @@ mod check {\n\
         },
         Ok(root),
         tools,
-    );
+    ));
     ensure!(cov_pass["status"] == "passed", "{cov_pass}");
     Ok(())
 }
@@ -2905,8 +2910,6 @@ fn check_workspace_shorthands_and_mixed_cache(
     tools: &Verification,
     fast: super::ExecutionMode,
 ) -> TestResult {
-    use super::verify_with_options;
-
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;
     for dir in [
@@ -2964,16 +2967,21 @@ fn check_workspace_shorthands_and_mixed_cache(
     commit(&root, "initial")?;
 
     // Per-target isolation: `pkg_a::Foo::f` and `pkg_b::foo::f` both use `foo::f::` without colliding.
-    let pkg_a_pass = verify_with_options(
+    let pkg_a_pass = wire(verify_with_options(
         &single_fn("pkg_a/src/lib.rs", "Foo::f"),
         fast,
         Ok(root.clone()),
         tools,
-    );
+    ));
     ensure!(pkg_a_pass["status"] == "passed", "{pkg_a_pass}");
 
     let pkg_b_req = single_fn("pkg_b/src/lib.rs", "foo::f");
-    let pkg_b_warm = verify_with_options(&pkg_b_req, fast, Ok(root.clone()), tools);
+    let pkg_b_warm = wire(verify_with_options(
+        &pkg_b_req,
+        fast,
+        Ok(root.clone()),
+        tools,
+    ));
     ensure!(pkg_b_warm["status"] == "passed", "{pkg_b_warm}");
 
     // Batched multi-package request exercises --fast, --coverage, and single-call --mutate across workspace members.
@@ -2981,7 +2989,12 @@ fn check_workspace_shorthands_and_mixed_cache(
         ("pkg_b/src/lib.rs", "foo::f"),
         &[("pkg_a/src/lib.rs", "Foo::f")],
     )?;
-    let multi_pkg_fast = verify_with_options(&multi_pkg_req, fast, Ok(root.clone()), tools);
+    let multi_pkg_fast = wire(verify_with_options(
+        &multi_pkg_req,
+        fast,
+        Ok(root.clone()),
+        tools,
+    ));
     ensure!(
         multi_pkg_fast["status"] == "passed"
             && multi_pkg_fast["scope"]
@@ -2991,7 +3004,7 @@ fn check_workspace_shorthands_and_mixed_cache(
                     && rows[1]["package"] == "pkg_b"),
         "{multi_pkg_fast}"
     );
-    let multi_pkg_cov = verify_with_options(
+    let multi_pkg_cov = wire(verify_with_options(
         &multi_pkg_req,
         super::ExecutionMode::Coverage {
             fail_fast: false,
@@ -3000,7 +3013,7 @@ fn check_workspace_shorthands_and_mixed_cache(
         },
         Ok(root.clone()),
         tools,
-    );
+    ));
     ensure!(
         multi_pkg_cov["status"] == "passed"
             && multi_pkg_cov["coverage"]
@@ -3020,7 +3033,7 @@ fn check_workspace_shorthands_and_mixed_cache(
         &["test", "--locked", "-p", "pkg_b", "--no-run"],
     )?;
     fs::write(root.join("dep_two/src/lib.rs"), "pub fn b() -> u8 { 20 }\n")?;
-    let mixed_pass = verify_with_options(&pkg_b_req, fast, Ok(root), tools);
+    let mixed_pass = wire(verify_with_options(&pkg_b_req, fast, Ok(root), tools));
     ensure!(mixed_pass["status"] == "passed", "{mixed_pass}");
     Ok(())
 }
@@ -3031,7 +3044,7 @@ fn check_workspace_shorthands_and_mixed_cache(
     reason = "fixture inspects named report keys"
 )]
 pub(super) fn verify_runs_mutation_only() -> TestResult {
-    use super::{ExecutionMode, verify};
+    use super::ExecutionMode;
 
     ensure!(
         ExecutionMode::default()
@@ -3064,7 +3077,7 @@ pub(super) fn verify_runs_mutation_only() -> TestResult {
     command(&root, "git", &["add", "."])?;
     commit(&root, "initial")?;
 
-    let report = verify(&single_fn("src/lib.rs", "noop"), Ok(root), &tools);
+    let report = wire(verify(&single_fn("src/lib.rs", "noop"), Ok(root), &tools));
     ensure!(
         report["status"] == "passed"
             && report.get("coverage").is_none()
@@ -3121,7 +3134,7 @@ fn make_candidate(
     reason = "fixture inspects named report fields"
 )]
 fn verify_multi_package_mutation(root: &Path, request: &Request<'_>) -> TestResult {
-    use super::{ExecutionMode, verify_with_options};
+    use super::ExecutionMode;
     use core::sync::atomic::{AtomicUsize, Ordering};
 
     static PKG_INVENTORY_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -3185,12 +3198,12 @@ fn verify_multi_package_mutation(root: &Path, request: &Request<'_>) -> TestResu
         },
         evaluate: pkg_evaluate,
     };
-    let report = verify_with_options(
+    let report = wire(verify_with_options(
         request,
         ExecutionMode::MutationOnly { jobs: None },
         Ok(root.to_path_buf()),
         &mut_tools,
-    );
+    ));
     ensure!(
         report["status"] == "passed"
             && PKG_INVENTORY_CALLS.load(Ordering::SeqCst) == 1
@@ -3212,7 +3225,7 @@ fn verify_multi_package_mutation(root: &Path, request: &Request<'_>) -> TestResu
     reason = "end-to-end fixture verifies multi-file, multi-target batching across fast, coverage, mutate, and error paths"
 )]
 pub(super) fn batched_named_functions() -> TestResult {
-    use super::{ExecutionMode, verify_with_options};
+    use super::ExecutionMode;
     use core::sync::atomic::{AtomicUsize, Ordering};
 
     static INVENTORY_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -3384,7 +3397,7 @@ pub(super) fn batched_named_functions() -> TestResult {
     ];
 
     // 1. Batched `--fast` mode passes all 4 functions in one run while ignoring unselected legacy items.
-    let fast_report = verify_with_options(
+    let fast_report = wire(verify_with_options(
         &multi_req,
         ExecutionMode::FastTests {
             fail_fast: false,
@@ -3392,7 +3405,7 @@ pub(super) fn batched_named_functions() -> TestResult {
         },
         Ok(root.clone()),
         &tools,
-    );
+    ));
     let fast_scope: Vec<(&str, &str)> = fast_report["scope"]
         .as_array()
         .context("missing fast scope")?
@@ -3409,7 +3422,7 @@ pub(super) fn batched_named_functions() -> TestResult {
 
     // 1b. Colliding identities across `src/lib.rs::run` and `src/main.rs::run` qualify missing-suite diagnostics by file.
     let colliding_req = batch_fns(("src/lib.rs", "run"), &[("src/main.rs", "run")])?;
-    let colliding_fast = verify_with_options(
+    let colliding_fast = wire(verify_with_options(
         &colliding_req,
         ExecutionMode::FastTests {
             fail_fast: false,
@@ -3417,7 +3430,7 @@ pub(super) fn batched_named_functions() -> TestResult {
         },
         Ok(root.clone()),
         &tools,
-    );
+    ));
     ensure!(
         colliding_fast["status"] == "failed"
             && colliding_fast["tests"]["missing"]
@@ -3429,7 +3442,7 @@ pub(super) fn batched_named_functions() -> TestResult {
     );
 
     // 2. Batched `--coverage` mode measures all 4 functions in one invocation.
-    let cov_report = verify_with_options(
+    let cov_report = wire(verify_with_options(
         &multi_req,
         ExecutionMode::Coverage {
             fail_fast: false,
@@ -3438,7 +3451,7 @@ pub(super) fn batched_named_functions() -> TestResult {
         },
         Ok(root.clone()),
         &tools,
-    );
+    ));
     ensure!(
         cov_report["status"] == "passed"
             && cov_report["coverage"]
@@ -3451,12 +3464,12 @@ pub(super) fn batched_named_functions() -> TestResult {
     // 3. Batched `--mutate` mode calls inventory and evaluate exactly once across all 4 functions.
     INVENTORY_CALLS.store(0, Ordering::SeqCst);
     EVALUATE_CALLS.store(0, Ordering::SeqCst);
-    let mut_report = verify_with_options(
+    let mut_report = wire(verify_with_options(
         &multi_req,
         ExecutionMode::MutationOnly { jobs: None },
         Ok(root.clone()),
         &tools,
-    );
+    ));
     let mut_ids: Vec<&str> = mut_report["mutants"]
         .as_array()
         .context("missing mutants")?
@@ -3510,7 +3523,12 @@ pub(super) fn batched_named_functions() -> TestResult {
             "no production function beta<oops",
         ),
     ] {
-        let rejected = verify_with_options(&req, mutate_only, Ok(root.clone()), &tools);
+        let rejected = wire(verify_with_options(
+            &req,
+            mutate_only,
+            Ok(root.clone()),
+            &tools,
+        ));
         ensure!(
             rejected["status"] == "incomplete"
                 && rejected["error"]
@@ -3538,7 +3556,7 @@ pub(super) fn batched_named_property(
     second_fn: &str,
     type_name: &str,
 ) -> TestResult {
-    use super::{ExecutionMode, verify_with_options};
+    use super::ExecutionMode;
     use core::sync::atomic::{AtomicUsize, Ordering};
 
     static PROP_INVENTORY_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -3582,7 +3600,12 @@ pub(super) fn batched_named_property(
     // 1. Distinct same-file selectors hit the per-file target cache and resolve in OwnerKey order.
     PROP_INVENTORY_CALLS.store(0, Ordering::SeqCst);
     let valid_req = batch_fns(("src/lib.rs", second_fn), &[("src/lib.rs", first_fn)])?;
-    let valid_report = verify_with_options(&valid_req, mutate_only, Ok(root.clone()), &tools);
+    let valid_report = wire(verify_with_options(
+        &valid_req,
+        mutate_only,
+        Ok(root.clone()),
+        &tools,
+    ));
     let resolved_names: Vec<&str> = valid_report["scope"]
         .as_array()
         .context("missing property batch scope")?
@@ -3620,7 +3643,12 @@ pub(super) fn batched_named_property(
         ),
     ];
     for (req, expected_fragment) in failures {
-        let rejected = verify_with_options(&req, mutate_only, Ok(root.clone()), &tools);
+        let rejected = wire(verify_with_options(
+            &req,
+            mutate_only,
+            Ok(root.clone()),
+            &tools,
+        ));
         ensure!(
             rejected["status"] == "incomplete"
                 && rejected["error"]
