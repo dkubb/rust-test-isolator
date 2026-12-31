@@ -487,16 +487,11 @@ fn write_coverage_rows(
             reason = "borrow CoverageDetail fields cleanly without ref patterns"
         )]
         match &row.detail {
-            CoverageDetail::Private {
-                combined_clients: _combined_clients,
-                covering_clients,
-                property_clients: _property_clients,
-                unit_clients: _unit_clients,
-            } => {
-                let clients = covering_clients.len();
+            CoverageDetail::Private { clients } => {
+                let covering = clients.covering_count();
                 writeln!(
                     out,
-                    "coverage {label} [private] {status} (clients={clients}, combined={combined_ok})",
+                    "coverage {label} [private] {status} (clients={covering}, combined={combined_ok})",
                 )?;
             }
             CoverageDetail::Public {
@@ -586,12 +581,13 @@ mod test_support {
     use super::{CliError, invoke};
     use crate::driver::{
         AxisCoverage, CombinedCoverage, CoverageDetail, CoverageRow, ExecutionMode, FunctionHit,
-        LineSpan, Metrics, MutantReport, RunReport, ScopeEntry, SuiteCoverage, TestsReport,
+        LineSpan, Metrics, MutantReport, PrivateClientCoverage, PrivateClients, RunReport,
+        ScopeEntry, SuiteCoverage, TestsReport,
     };
     use proptest::test_runner::{Config, FileFailurePersistence};
     use rust_test_isolator::checkout::GitTreeId;
     use rust_test_isolator::mutation::MutantId;
-    use rust_test_isolator::selection::{FunctionIdentity, TestName, TestPrefix};
+    use rust_test_isolator::selection::{ClientPrefixes, FunctionIdentity, TestName};
     use rust_test_isolator::workspace::{PackageName, SourcePath, TargetName};
     use rust_test_isolator::{CheckEvidence, Status};
     use serde_json::{Value, json};
@@ -730,20 +726,27 @@ mod test_support {
             };
         }
         let priv_covered = status == Status::Passed;
-        let unit_client = TestPrefix::try_new("tests::pub_fn::".to_owned()).expect("valid prefix");
-        let prop_client =
-            TestPrefix::try_new("proptests::pub_fn::".to_owned()).expect("valid prefix");
-        let unit_clients: Vec<_> = priv_covered.then_some(unit_client).into_iter().collect();
-        let prop_clients: Vec<_> = priv_covered.then_some(prop_client).into_iter().collect();
+        let pub_prefixes =
+            ClientPrefixes::from_contract::<&str, _>(&[], &["pub_fn"]).expect("valid prefixes");
+        let mut priv_clients = PrivateClients::new();
+        if priv_covered {
+            priv_clients
+                .try_insert(
+                    pub_prefixes,
+                    PrivateClientCoverage {
+                        combined_covered: true,
+                        property_covered: true,
+                        unit_covered: true,
+                    },
+                )
+                .expect("unique private client");
+        }
         RunReport {
             coverage: Some(vec![
                 public_coverage_row("src/lib.rs", "pub_fn", true, true, true),
                 CoverageRow {
                     detail: CoverageDetail::Private {
-                        combined_clients: unit_clients.clone(),
-                        covering_clients: unit_clients.clone(),
-                        property_clients: prop_clients,
-                        unit_clients,
+                        clients: priv_clients,
                     },
                     file: SourcePath::try_new("src/lib.rs".to_owned()).expect("valid file"),
                     function: FunctionIdentity::try_new("priv_fn".to_owned()).expect("valid fn"),

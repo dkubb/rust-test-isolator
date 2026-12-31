@@ -277,6 +277,9 @@ pub(crate) enum CoverageError {
         /// Oversized test name.
         name: String,
     },
+    /// Private client coverage map rejected colliding projected test prefixes.
+    #[error(transparent)]
+    PrivateClients(#[from] PrivateClientsError),
     /// Proc-macro span collapse mapped a function's coverage regions to a single line outside its span.
     #[error(
         "proc-macro span collapse prevented line/branch coverage attribution for {identity} in {file}:{start_line}-{end_line} (LLVM mapped `{symbol}` to collapsed line {collapsed_line}; upgrade the proc-macro crate such as verin to preserve token spans)"
@@ -876,19 +879,113 @@ impl Serialize for SuiteCoverage {
     }
 }
 
+/// Per-client coverage outcome for one public client of a private helper.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PrivateClientCoverage {
+    /// Whether this client's merged unit and property profile covered the helper.
+    pub combined_covered: bool,
+    /// Whether this client's standalone property suite covered the helper.
+    pub property_covered: bool,
+    /// Whether this client's standalone unit suite covered the helper.
+    pub unit_covered: bool,
+}
+
+impl PrivateClientCoverage {
+    /// Whether this client's standalone unit and property suites both covered the helper.
+    #[inline]
+    #[must_use]
+    pub const fn covers_both(self) -> bool {
+        self.unit_covered && self.property_covered
+    }
+}
+
+/// Error inserting a client into [`PrivateClients`] when its projected prefix collides.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum PrivateClientsError {
+    /// Another client already occupies the same projected property test prefix.
+    #[error("duplicate private client property prefix `{prefix}`")]
+    DuplicatePropertyPrefix {
+        /// Colliding canonical property prefix.
+        prefix: TestPrefix,
+    },
+    /// Another client already occupies the same projected unit test prefix.
+    #[error("duplicate private client unit prefix `{prefix}`")]
+    DuplicateUnitPrefix {
+        /// Colliding canonical unit prefix.
+        prefix: TestPrefix,
+    },
+}
+
+/// Unique per-client coverage map enforcing distinct projected unit and property prefixes.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PrivateClients {
+    /// Entries keyed by cohesive client prefixes; both projected `unit()` and `property()` are unique.
+    entries: BTreeMap<ClientPrefixes, PrivateClientCoverage>,
+}
+
+impl PrivateClients {
+    /// Create an empty private-client coverage map.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+        }
+    }
+
+    /// Insert one client's coverage outcome after verifying its projected unit and property prefixes are unique.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PrivateClientsError::DuplicateUnitPrefix`] if another entry projects the same
+    /// unit test prefix, or [`PrivateClientsError::DuplicatePropertyPrefix`] if another entry
+    /// projects the same property test prefix.
+    #[inline]
+    pub fn try_insert(
+        &mut self,
+        prefixes: ClientPrefixes,
+        coverage: PrivateClientCoverage,
+    ) -> Result<(), PrivateClientsError> {
+        if self
+            .entries
+            .keys()
+            .any(|existing| existing.unit() == prefixes.unit())
+        {
+            return Err(PrivateClientsError::DuplicateUnitPrefix {
+                prefix: prefixes.unit().clone(),
+            });
+        }
+        if self
+            .entries
+            .keys()
+            .any(|existing| existing.property() == prefixes.property())
+        {
+            return Err(PrivateClientsError::DuplicatePropertyPrefix {
+                prefix: prefixes.property().clone(),
+            });
+        }
+        let _replaced = self.entries.insert(prefixes, coverage);
+        Ok(())
+    }
+
+    /// Count how many unique clients covered the private helper in both standalone suites.
+    #[inline]
+    #[must_use]
+    pub fn covering_count(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|client| client.covers_both())
+            .count()
+    }
+}
+
 /// Public standalone or private client-attributed coverage measurements for one function.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CoverageDetail {
     /// Private helper attributed through its public module clients.
     Private {
-        /// Public client unit prefixes whose combined suite covered this helper.
-        combined_clients: Vec<TestPrefix>,
-        /// Public client unit prefixes whose unit and property suites both covered this helper.
-        covering_clients: Vec<TestPrefix>,
-        /// Public client property prefixes that covered this helper.
-        property_clients: Vec<TestPrefix>,
-        /// Public client unit prefixes that covered this helper.
-        unit_clients: Vec<TestPrefix>,
+        /// Unique per-client coverage outcomes enforcing disjoint projected unit and property prefixes.
+        clients: PrivateClients,
     },
     /// Public production function measured against standalone unit, property, and combined suites.
     Public {
@@ -922,18 +1019,17 @@ impl CoverageRow {
     /// Whether this function satisfied its required standalone unit and property coverage.
     #[inline]
     #[must_use]
-    pub const fn passed(&self) -> bool {
+    pub fn passed(&self) -> bool {
         #[expect(
             clippy::pattern_type_mismatch,
             reason = "borrow CoverageDetail fields cleanly without ref patterns"
         )]
         match &self.detail {
-            CoverageDetail::Private {
-                combined_clients: _combined_clients,
-                covering_clients,
-                property_clients: _property_clients,
-                unit_clients: _unit_clients,
-            } => !covering_clients.is_empty(),
+            CoverageDetail::Private { clients } => clients
+                .entries
+                .values()
+                .copied()
+                .any(PrivateClientCoverage::covers_both),
             CoverageDetail::Public {
                 combined: _combined,
                 property,
@@ -945,18 +1041,16 @@ impl CoverageRow {
     /// Whether combined unit and property execution covered this function.
     #[inline]
     #[must_use]
-    pub const fn combined_passed(&self) -> bool {
+    pub fn combined_passed(&self) -> bool {
         #[expect(
             clippy::pattern_type_mismatch,
             reason = "borrow CoverageDetail fields cleanly without ref patterns"
         )]
         match &self.detail {
-            CoverageDetail::Private {
-                combined_clients,
-                covering_clients: _covering_clients,
-                property_clients: _property_clients,
-                unit_clients: _unit_clients,
-            } => !combined_clients.is_empty(),
+            CoverageDetail::Private { clients } => clients
+                .entries
+                .values()
+                .any(|client| client.combined_covered),
             CoverageDetail::Public {
                 combined,
                 property: _property,
@@ -997,10 +1091,10 @@ impl Serialize for CoverageRow {
             span_lines: [usize; 2],
             passed: bool,
             combined_passed: bool,
-            covering_clients: &'row [TestPrefix],
-            unit_clients: &'row [TestPrefix],
-            property_clients: &'row [TestPrefix],
-            combined_clients: &'row [TestPrefix],
+            covering_clients: Vec<&'row TestPrefix>,
+            unit_clients: Vec<&'row TestPrefix>,
+            property_clients: Vec<&'row TestPrefix>,
+            combined_clients: Vec<&'row TestPrefix>,
         }
 
         let span_lines = [*self.span_lines.start(), *self.span_lines.end()];
@@ -1027,26 +1121,45 @@ impl Serialize for CoverageRow {
                 combined: *combined,
             }
             .serialize(serializer),
-            CoverageDetail::Private {
-                combined_clients,
-                covering_clients,
-                property_clients,
-                unit_clients,
-            } => PrivateWire {
-                file: &self.file,
-                function: &self.function,
-                visibility: "private",
-                package: &self.package,
-                target: &self.target,
-                span_lines,
-                passed: self.passed(),
-                combined_passed: self.combined_passed(),
-                covering_clients,
-                unit_clients,
-                property_clients,
-                combined_clients,
+            CoverageDetail::Private { clients } => {
+                let mut covering_clients = Vec::new();
+                let mut unit_clients = Vec::new();
+                let mut property_clients = Vec::new();
+                let mut combined_clients = Vec::new();
+                for (prefixes, client) in &clients.entries {
+                    if client.unit_covered {
+                        unit_clients.push(prefixes.unit());
+                    }
+                    if client.property_covered {
+                        property_clients.push(prefixes.property());
+                    }
+                    if client.covers_both() {
+                        covering_clients.push(prefixes.unit());
+                    }
+                    if client.combined_covered {
+                        combined_clients.push(prefixes.unit());
+                    }
+                }
+                covering_clients.sort_unstable();
+                unit_clients.sort_unstable();
+                property_clients.sort_unstable();
+                combined_clients.sort_unstable();
+                PrivateWire {
+                    file: &self.file,
+                    function: &self.function,
+                    visibility: "private",
+                    package: &self.package,
+                    target: &self.target,
+                    span_lines,
+                    passed: self.passed(),
+                    combined_passed: self.combined_passed(),
+                    covering_clients,
+                    unit_clients,
+                    property_clients,
+                    combined_clients,
+                }
+                .serialize(serializer)
             }
-            .serialize(serializer),
         }
     }
 }
@@ -3974,10 +4087,7 @@ fn measure_private_item(
 ) -> Result<CoverageRow, CoverageError> {
     let lines = span_lines(item.source, item.span);
     let abs_file = root.join(item.file);
-    let mut covering_clients = Vec::new();
-    let mut unit_clients = Vec::new();
-    let mut property_clients = Vec::new();
-    let mut combined_clients = Vec::new();
+    let mut measured_clients = PrivateClients::new();
 
     for prefixes in clients {
         let key = ClientKey {
@@ -4011,26 +4121,22 @@ fn measure_private_item(
             .as_ref()
             .and_then(|rows| rows.get(slot))
             .is_some_and(|measured| measured.is_complete());
-        if unit_ok {
-            unit_clients.push(prefixes.unit().clone());
-        }
-        if prop_ok {
-            property_clients.push(prefixes.property().clone());
-        }
-        if unit_ok && prop_ok {
-            covering_clients.push(prefixes.unit().clone());
-        }
-        if combined_ok {
-            combined_clients.push(prefixes.unit().clone());
+        if unit_ok || prop_ok || combined_ok {
+            let outcome = PrivateClientCoverage {
+                combined_covered: combined_ok,
+                property_covered: prop_ok,
+                unit_covered: unit_ok,
+            };
+            if measured_clients.entries.get(prefixes) == Some(&outcome) {
+                continue;
+            }
+            measured_clients.try_insert(prefixes.clone(), outcome)?;
         }
     }
 
     Ok(CoverageRow {
         detail: CoverageDetail::Private {
-            combined_clients,
-            covering_clients,
-            property_clients,
-            unit_clients,
+            clients: measured_clients,
         },
         file: item.file.clone(),
         function: item.identity.clone(),
@@ -5645,7 +5751,7 @@ mod tests {
             AxisCoverage, CombinedCoverage, CoverageDetail, CoverageRow, FunctionHit, LineSpan,
             Metrics, SuiteCoverage,
         };
-        use crate::selection::{FunctionIdentity, TestName, TestPrefix};
+        use crate::selection::{FunctionIdentity, TestName};
         use crate::workspace::{PackageName, SourcePath, TargetName};
         use serde_json::json;
 
@@ -5670,10 +5776,12 @@ mod tests {
         }
 
         mod passed {
+            use super::super::super::{PrivateClientCoverage, PrivateClients};
             use super::{
-                CombinedCoverage, CoverageDetail, SuiteCoverage, TestName, TestPrefix,
-                complete_metrics, sample_row,
+                CombinedCoverage, CoverageDetail, SuiteCoverage, TestName, complete_metrics,
+                sample_row,
             };
+            use crate::selection::ClientPrefixes;
 
             #[test]
             fn checks_both_public_suites_or_nonempty_private_covering_clients() {
@@ -5709,25 +5817,51 @@ mod tests {
                     })
                     .passed()
                 );
-                let unit_prefix =
-                    TestPrefix::try_new("tests::pub_fn::".to_owned()).expect("prefix");
-                let prop_prefix =
-                    TestPrefix::try_new("proptests::pub_fn::".to_owned()).expect("prefix");
+                let pub_client =
+                    ClientPrefixes::from_contract::<&str, _>(&[], &["pub_fn"]).expect("prefix");
+                let other_client =
+                    ClientPrefixes::from_contract::<&str, _>(&[], &["other_fn"]).expect("prefix");
+                let mut passing_clients = PrivateClients::new();
+                passing_clients
+                    .try_insert(
+                        pub_client.clone(),
+                        PrivateClientCoverage {
+                            combined_covered: true,
+                            property_covered: true,
+                            unit_covered: true,
+                        },
+                    )
+                    .expect("unique");
                 assert!(
                     sample_row(CoverageDetail::Private {
-                        combined_clients: vec![unit_prefix.clone()],
-                        covering_clients: vec![unit_prefix.clone()],
-                        property_clients: vec![prop_prefix],
-                        unit_clients: vec![unit_prefix.clone()],
+                        clients: passing_clients,
                     })
                     .passed()
                 );
+                let mut split_clients = PrivateClients::new();
+                split_clients
+                    .try_insert(
+                        pub_client,
+                        PrivateClientCoverage {
+                            combined_covered: true,
+                            property_covered: false,
+                            unit_covered: true,
+                        },
+                    )
+                    .expect("unique");
+                split_clients
+                    .try_insert(
+                        other_client,
+                        PrivateClientCoverage {
+                            combined_covered: true,
+                            property_covered: true,
+                            unit_covered: false,
+                        },
+                    )
+                    .expect("unique");
                 assert!(
                     !sample_row(CoverageDetail::Private {
-                        combined_clients: vec![unit_prefix],
-                        covering_clients: Vec::new(),
-                        property_clients: Vec::new(),
-                        unit_clients: Vec::new(),
+                        clients: split_clients,
                     })
                     .passed()
                 );
@@ -5735,14 +5869,16 @@ mod tests {
         }
 
         mod combined_passed {
+            use super::super::super::{PrivateClientCoverage, PrivateClients};
             use super::{
-                CombinedCoverage, CoverageDetail, SuiteCoverage, TestPrefix, complete_metrics,
-                sample_row,
+                CombinedCoverage, CoverageDetail, SuiteCoverage, complete_metrics, sample_row,
             };
+            use crate::selection::ClientPrefixes;
 
             #[test]
             fn checks_combined_metrics_for_public_or_combined_clients_for_private() {
-                let prefix = TestPrefix::try_new("tests::pub_fn::".to_owned()).expect("prefix");
+                let pub_client =
+                    ClientPrefixes::from_contract::<&str, _>(&[], &["pub_fn"]).expect("prefix");
                 assert!(
                     sample_row(CoverageDetail::Public {
                         combined: CombinedCoverage::Measured(complete_metrics()),
@@ -5759,21 +5895,37 @@ mod tests {
                     })
                     .combined_passed()
                 );
+                let mut combined_ok = PrivateClients::new();
+                combined_ok
+                    .try_insert(
+                        pub_client.clone(),
+                        PrivateClientCoverage {
+                            combined_covered: true,
+                            property_covered: false,
+                            unit_covered: false,
+                        },
+                    )
+                    .expect("unique");
                 assert!(
                     sample_row(CoverageDetail::Private {
-                        combined_clients: vec![prefix.clone()],
-                        covering_clients: Vec::new(),
-                        property_clients: Vec::new(),
-                        unit_clients: Vec::new(),
+                        clients: combined_ok,
                     })
                     .combined_passed()
                 );
+                let mut combined_miss = PrivateClients::new();
+                combined_miss
+                    .try_insert(
+                        pub_client,
+                        PrivateClientCoverage {
+                            combined_covered: false,
+                            property_covered: false,
+                            unit_covered: true,
+                        },
+                    )
+                    .expect("unique");
                 assert!(
                     !sample_row(CoverageDetail::Private {
-                        combined_clients: Vec::new(),
-                        covering_clients: Vec::new(),
-                        property_clients: Vec::new(),
-                        unit_clients: vec![prefix],
+                        clients: combined_miss,
                     })
                     .combined_passed()
                 );
@@ -5781,10 +5933,12 @@ mod tests {
         }
 
         mod serialize {
+            use super::super::super::{PrivateClientCoverage, PrivateClients};
             use super::{
-                CombinedCoverage, CoverageDetail, SuiteCoverage, TestName, TestPrefix,
-                complete_metrics, json, sample_row,
+                CombinedCoverage, CoverageDetail, SuiteCoverage, TestName, complete_metrics, json,
+                sample_row,
             };
+            use crate::selection::ClientPrefixes;
 
             #[test]
             fn emits_exact_wire_schema_for_public_and_private_rows() {
@@ -5821,16 +5975,32 @@ mod tests {
                     })
                 );
 
-                let unit_prefix =
-                    TestPrefix::try_new("tests::pub_fn::".to_owned()).expect("prefix");
-                let prop_prefix =
-                    TestPrefix::try_new("proptests::pub_fn::".to_owned()).expect("prefix");
-                let private_row = sample_row(CoverageDetail::Private {
-                    combined_clients: vec![unit_prefix.clone()],
-                    covering_clients: vec![unit_prefix.clone()],
-                    property_clients: vec![prop_prefix],
-                    unit_clients: vec![unit_prefix],
-                });
+                let pub_client =
+                    ClientPrefixes::from_contract::<&str, _>(&[], &["pub_fn"]).expect("prefix");
+                let other_client =
+                    ClientPrefixes::from_contract::<&str, _>(&[], &["other_fn"]).expect("prefix");
+                let mut clients = PrivateClients::new();
+                clients
+                    .try_insert(
+                        pub_client,
+                        PrivateClientCoverage {
+                            combined_covered: true,
+                            property_covered: true,
+                            unit_covered: true,
+                        },
+                    )
+                    .expect("unique");
+                clients
+                    .try_insert(
+                        other_client,
+                        PrivateClientCoverage {
+                            combined_covered: false,
+                            property_covered: false,
+                            unit_covered: false,
+                        },
+                    )
+                    .expect("unique");
+                let private_row = sample_row(CoverageDetail::Private { clients });
                 assert_eq!(
                     serde_json::to_value(&private_row).expect("serialize private row"),
                     json!({
@@ -5848,6 +6018,179 @@ mod tests {
                         "combined_clients": ["tests::pub_fn::"],
                     })
                 );
+            }
+
+            #[test]
+            fn sorts_serialized_private_client_arrays_lexicographically_by_prefix() {
+                let start: usize = 10;
+                let end: usize = 20;
+                let root_alpha =
+                    ClientPrefixes::from_contract::<&str, _>(&[], &["alpha"]).expect("alpha");
+                let nested_alpha =
+                    ClientPrefixes::from_contract(&["alpha"], &["beta"]).expect("nested");
+                let mut ordered_clients = PrivateClients::new();
+                ordered_clients
+                    .try_insert(
+                        root_alpha,
+                        PrivateClientCoverage {
+                            combined_covered: true,
+                            property_covered: true,
+                            unit_covered: true,
+                        },
+                    )
+                    .expect("unique root");
+                ordered_clients
+                    .try_insert(
+                        nested_alpha,
+                        PrivateClientCoverage {
+                            combined_covered: true,
+                            property_covered: true,
+                            unit_covered: true,
+                        },
+                    )
+                    .expect("unique nested");
+                let ordered_row = sample_row(CoverageDetail::Private {
+                    clients: ordered_clients,
+                });
+                // Nested `alpha::tests::beta::` sorts before root `tests::alpha::` by serialized prefix string.
+                assert_eq!(
+                    serde_json::to_value(&ordered_row).expect("serialize ordered private row"),
+                    json!({
+                        "file": "src/lib.rs",
+                        "function": "pkg::demo",
+                        "visibility": "private",
+                        "package": "pkg",
+                        "target": "pkg",
+                        "span_lines": [start, end],
+                        "passed": true,
+                        "combined_passed": true,
+                        "covering_clients": ["alpha::tests::beta::", "tests::alpha::"],
+                        "unit_clients": ["alpha::tests::beta::", "tests::alpha::"],
+                        "property_clients": ["alpha::proptests::beta::", "proptests::alpha::"],
+                        "combined_clients": ["alpha::tests::beta::", "tests::alpha::"],
+                    })
+                );
+            }
+        }
+    }
+
+    mod private_clients {
+        #![expect(clippy::expect_used, reason = "fixed test prefixes are valid")]
+
+        mod new {
+            use super::super::super::PrivateClients;
+
+            #[test]
+            fn initializes_empty_collection_with_zero_covering_clients() {
+                let empty = PrivateClients::new();
+                assert_eq!(empty.covering_count(), 0);
+            }
+        }
+
+        mod try_insert {
+            use super::super::super::{PrivateClientCoverage, PrivateClients, PrivateClientsError};
+            use crate::selection::ClientPrefixes;
+
+            #[test]
+            fn rejects_colliding_unit_or_property_prefixes_across_distinct_client_paths() {
+                let full = PrivateClientCoverage {
+                    combined_covered: true,
+                    property_covered: true,
+                    unit_covered: true,
+                };
+                let root_tests_f =
+                    ClientPrefixes::from_contract::<&str, _>(&[], &["tests", "f"]).expect("root");
+                let mod_tests_f =
+                    ClientPrefixes::from_contract(&["tests"], &["f"]).expect("mod tests");
+                assert_eq!(root_tests_f.unit(), mod_tests_f.unit());
+                assert_ne!(root_tests_f.property(), mod_tests_f.property());
+
+                let mut unit_set = PrivateClients::new();
+                unit_set.try_insert(root_tests_f, full).expect("first ok");
+                assert_eq!(
+                    unit_set.try_insert(mod_tests_f.clone(), full),
+                    Err(PrivateClientsError::DuplicateUnitPrefix {
+                        prefix: mod_tests_f.unit().clone(),
+                    })
+                );
+
+                let root_props_f =
+                    ClientPrefixes::from_contract::<&str, _>(&[], &["proptests", "f"])
+                        .expect("root prop");
+                let mod_props_f =
+                    ClientPrefixes::from_contract(&["proptests"], &["f"]).expect("mod prop");
+                assert_ne!(root_props_f.unit(), mod_props_f.unit());
+                assert_eq!(root_props_f.property(), mod_props_f.property());
+
+                let mut prop_set = PrivateClients::new();
+                prop_set.try_insert(root_props_f, full).expect("first ok");
+                assert_eq!(
+                    prop_set.try_insert(mod_props_f.clone(), full),
+                    Err(PrivateClientsError::DuplicatePropertyPrefix {
+                        prefix: mod_props_f.property().clone(),
+                    })
+                );
+            }
+        }
+
+        mod covering_count {
+            use super::super::super::{PrivateClientCoverage, PrivateClients};
+            use crate::selection::ClientPrefixes;
+
+            #[test]
+            fn counts_only_clients_covering_both_standalone_suites() {
+                let mut set = PrivateClients::new();
+                assert_eq!(set.covering_count(), 0);
+                for (name, unit_covered, property_covered, combined_covered) in [
+                    ("unit_only", true, false, false),
+                    ("prop_only", false, true, false),
+                    ("comb_only", false, false, true),
+                ] {
+                    set.try_insert(
+                        ClientPrefixes::from_contract::<&str, _>(&[], &[name]).expect("pfx"),
+                        PrivateClientCoverage {
+                            combined_covered,
+                            property_covered,
+                            unit_covered,
+                        },
+                    )
+                    .expect("unique");
+                }
+                assert_eq!(set.covering_count(), 0);
+                for (idx, name) in ["both_one", "both_two"].into_iter().enumerate() {
+                    set.try_insert(
+                        ClientPrefixes::from_contract::<&str, _>(&[], &[name]).expect("pfx"),
+                        PrivateClientCoverage {
+                            combined_covered: true,
+                            property_covered: true,
+                            unit_covered: true,
+                        },
+                    )
+                    .expect("unique");
+                    assert_eq!(set.covering_count(), idx.checked_add(1).expect("bounded"));
+                }
+            }
+        }
+    }
+
+    mod private_client_coverage {
+        mod covers_both {
+            use super::super::super::PrivateClientCoverage;
+
+            #[test]
+            fn true_only_when_unit_and_property_both_covered() {
+                for unit_covered in [false, true] {
+                    for property_covered in [false, true] {
+                        for combined_covered in [false, true] {
+                            let entry = PrivateClientCoverage {
+                                combined_covered,
+                                property_covered,
+                                unit_covered,
+                            };
+                            assert_eq!(entry.covers_both(), unit_covered && property_covered);
+                        }
+                    }
+                }
             }
         }
     }
@@ -6612,6 +6955,115 @@ mod tests {
                     && identity == "domain::GitOid::is_sha1"
                     && symbol.contains("GitOid7is_sha1")
             ));
+        }
+
+        #[test]
+        fn measure_private_item_derives_all_four_client_arrays_from_five_client_shapes() {
+            use super::super::{
+                AxisCoverage, BTreeMap, ClientKey, ClientMetrics, ClientPrefixes, CoverageRow,
+                FunctionHit, Metrics, measure_private_item,
+            };
+            use crate::FunctionSpan;
+            use crate::selection::{FunctionIdentity, OwnerSuites};
+            use crate::workspace::{
+                ExternalTestTargets, PackageName, SourcePath, TargetKey, TargetKind, TargetName,
+            };
+            use serde_json::json;
+            use std::path::Path;
+
+            let metric = |uncovered: usize| Metrics {
+                branches: AxisCoverage::try_new(uncovered, 2).expect("branches"),
+                function: FunctionHit::Hit,
+                lines: AxisCoverage::try_new(uncovered, 3).expect("lines"),
+                regions: AxisCoverage::try_new(uncovered, 4).expect("regions"),
+            };
+            let complete = metric(0);
+            let partial = metric(1);
+            let root = Path::new("/repo");
+            let file = SourcePath::try_new("src/lib.rs".to_owned()).expect("file");
+            let pkg = PackageName::try_new("pkg".to_owned()).expect("pkg");
+            let tgt = TargetName::try_new("pkg".to_owned()).expect("tgt");
+            let id = FunctionIdentity::try_new("helper".to_owned()).expect("id");
+            let specs = [
+                ("both", true, true, true),
+                ("unit_only", true, false, false),
+                ("prop_only", false, true, false),
+                ("comb_only", false, false, true),
+                ("uncovered", false, false, false),
+            ];
+            let mut clients = Vec::new();
+            let mut cache = BTreeMap::new();
+            for (name, unit_ok, prop_ok, comb_ok) in specs {
+                let prefixes = ClientPrefixes::from_contract::<&str, _>(&[], &[name]).expect("pfx");
+                let choose = |ok: bool| Some(vec![if ok { complete } else { partial }]);
+                cache.insert(
+                    ClientKey {
+                        file: root.join(&file),
+                        prefixes: prefixes.clone(),
+                        target: TargetKey::new(pkg.clone(), TargetKind::Lib, tgt.clone()),
+                    },
+                    ClientMetrics {
+                        combined: choose(comb_ok),
+                        property: (Vec::new(), choose(prop_ok)),
+                        property_collapsed: Vec::new(),
+                        unit: (Vec::new(), choose(unit_ok)),
+                        unit_collapsed: Vec::new(),
+                    },
+                );
+                clients.push(prefixes);
+            }
+
+            let suites = OwnerSuites::Private(clients.clone());
+            let source = "fn helper() {}\n";
+            let item = TargetItem {
+                external_targets: ExternalTestTargets::default(),
+                file: &file,
+                identity: &id,
+                package: &pkg,
+                source,
+                span: FunctionSpan::new(0, source.len()).expect("span"),
+                suites: &suites,
+                target_kind: TargetKind::Lib,
+                target_name: &tgt,
+            };
+
+            let assert_arrays =
+                |row: &CoverageRow, cov: &[&str], unit: &[&str], prop: &[&str], comb: &[&str]| {
+                    let wire = serde_json::to_value(row).expect("serialize private row");
+                    assert_eq!(wire.get("covering_clients"), Some(&json!(cov)));
+                    assert_eq!(wire.get("unit_clients"), Some(&json!(unit)));
+                    assert_eq!(wire.get("property_clients"), Some(&json!(prop)));
+                    assert_eq!(wire.get("combined_clients"), Some(&json!(comb)));
+                };
+
+            let full = measure_private_item(root, &item, &clients, 0, &cache)
+                .expect("measure all five client shapes");
+            assert!(full.passed() && full.combined_passed());
+            assert_arrays(
+                &full,
+                &["tests::both::"],
+                &["tests::both::", "tests::unit_only::"],
+                &["proptests::both::", "proptests::prop_only::"],
+                &["tests::both::", "tests::comb_only::"],
+            );
+
+            let mut duplicated_reversed: Vec<_> = clients.iter().rev().cloned().collect();
+            duplicated_reversed.push(clients.first().expect("first client").clone());
+            let deduped = measure_private_item(root, &item, &duplicated_reversed, 0, &cache)
+                .expect("measure reversed clients with duplicate prefix");
+            assert_eq!(deduped, full);
+
+            let without_both =
+                measure_private_item(root, &item, clients.get(1..).expect("tail"), 0, &cache)
+                    .expect("measure without full client");
+            assert!(!without_both.passed() && without_both.combined_passed());
+            assert_arrays(
+                &without_both,
+                &[],
+                &["tests::unit_only::"],
+                &["proptests::prop_only::"],
+                &["tests::comb_only::"],
+            );
         }
     }
 
@@ -8330,7 +8782,7 @@ mod proptests {
             AxisCoverage, CombinedCoverage, CoverageDetail, CoverageRow, FunctionHit, LineSpan,
             Metrics, SuiteCoverage,
         };
-        use crate::selection::{FunctionIdentity, TestName, TestPrefix};
+        use crate::selection::{FunctionIdentity, TestName};
         use crate::workspace::{PackageName, SourcePath, TargetName};
         use proptest::prelude::*;
         use proptest::test_runner::Config;
@@ -8379,10 +8831,9 @@ mod proptests {
         }
 
         mod passed {
-            use super::{
-                Config, CoverageDetail, TestPrefix, any, combined_for, proptest, row_with,
-                suite_for,
-            };
+            use super::super::super::{PrivateClientCoverage, PrivateClients};
+            use super::{Config, CoverageDetail, any, combined_for, proptest, row_with, suite_for};
+            use crate::selection::ClientPrefixes;
 
             proptest! {
                 #![proptest_config(Config::with_cases(32))]
@@ -8405,42 +8856,29 @@ mod proptests {
                     );
                     assert_eq!(public_row.passed(), unit_ok && prop_ok);
 
-                    let unit_prefix =
-                        TestPrefix::try_new("tests::c::".to_owned()).expect("unit prefix");
-                    let prop_prefix =
-                        TestPrefix::try_new("proptests::c::".to_owned()).expect("prop prefix");
-                    let private_row = row_with(
-                        1,
-                        2,
-                        CoverageDetail::Private {
-                            combined_clients: (has_covering || has_combined)
-                                .then(|| unit_prefix.clone())
-                                .into_iter()
-                                .collect(),
-                            covering_clients: has_covering
-                                .then(|| unit_prefix.clone())
-                                .into_iter()
-                                .collect(),
-                            property_clients: has_covering
-                                .then_some(prop_prefix)
-                                .into_iter()
-                                .collect(),
-                            unit_clients: has_covering
-                                .then_some(unit_prefix)
-                                .into_iter()
-                                .collect(),
-                        },
-                    );
+                    let client_prefixes =
+                        ClientPrefixes::from_contract::<&str, _>(&[], &["c"]).expect("prefixes");
+                    let mut clients = PrivateClients::new();
+                    clients
+                        .try_insert(
+                            client_prefixes,
+                            PrivateClientCoverage {
+                                combined_covered: has_covering || has_combined,
+                                property_covered: has_covering,
+                                unit_covered: has_covering,
+                            },
+                        )
+                        .expect("unique");
+                    let private_row = row_with(1, 2, CoverageDetail::Private { clients });
                     assert_eq!(private_row.passed(), has_covering);
                 }
             }
         }
 
         mod combined_passed {
-            use super::{
-                Config, CoverageDetail, TestPrefix, any, combined_for, proptest, row_with,
-                suite_for,
-            };
+            use super::super::super::{PrivateClientCoverage, PrivateClients};
+            use super::{Config, CoverageDetail, any, combined_for, proptest, row_with, suite_for};
+            use crate::selection::ClientPrefixes;
 
             proptest! {
                 #![proptest_config(Config::with_cases(32))]
@@ -8463,43 +8901,32 @@ mod proptests {
                     );
                     assert_eq!(public_row.combined_passed(), comb_ok);
 
-                    let unit_prefix =
-                        TestPrefix::try_new("tests::c::".to_owned()).expect("unit prefix");
-                    let prop_prefix =
-                        TestPrefix::try_new("proptests::c::".to_owned()).expect("prop prefix");
+                    let client_prefixes =
+                        ClientPrefixes::from_contract::<&str, _>(&[], &["c"]).expect("prefixes");
                     let combined_present = has_covering || has_combined;
-                    let private_row = row_with(
-                        1,
-                        2,
-                        CoverageDetail::Private {
-                            combined_clients: combined_present
-                                .then(|| unit_prefix.clone())
-                                .into_iter()
-                                .collect(),
-                            covering_clients: has_covering
-                                .then(|| unit_prefix.clone())
-                                .into_iter()
-                                .collect(),
-                            property_clients: has_covering
-                                .then_some(prop_prefix)
-                                .into_iter()
-                                .collect(),
-                            unit_clients: has_covering
-                                .then_some(unit_prefix)
-                                .into_iter()
-                                .collect(),
-                        },
-                    );
+                    let mut clients = PrivateClients::new();
+                    clients
+                        .try_insert(
+                            client_prefixes,
+                            PrivateClientCoverage {
+                                combined_covered: combined_present,
+                                property_covered: has_covering,
+                                unit_covered: has_covering,
+                            },
+                        )
+                        .expect("unique");
+                    let private_row = row_with(1, 2, CoverageDetail::Private { clients });
                     assert_eq!(private_row.combined_passed(), combined_present);
                 }
             }
         }
 
         mod serialize {
+            use super::super::super::{PrivateClientCoverage, PrivateClients};
             use super::{
-                Config, CoverageDetail, TestPrefix, any, combined_for, json, proptest, row_with,
-                suite_for,
+                Config, CoverageDetail, any, combined_for, json, proptest, row_with, suite_for,
             };
+            use crate::selection::ClientPrefixes;
 
             proptest! {
                 #![proptest_config(Config::with_cases(32))]
@@ -8544,45 +8971,102 @@ mod proptests {
                         })
                     );
 
-                    let unit_only =
-                        TestPrefix::try_new(format!("tests::{client}_u::")).expect("unit prefix");
-                    let prop_only = TestPrefix::try_new(format!("proptests::{client}_p::"))
-                        .expect("prop prefix");
-                    let both_unit = TestPrefix::try_new(format!("tests::{client}_both::"))
-                        .expect("both unit prefix");
-                    let both_prop = TestPrefix::try_new(format!("proptests::{client}_both::"))
-                        .expect("both prop prefix");
-                    let comb_client = TestPrefix::try_new(format!("tests::{client}_comb::"))
-                        .expect("comb prefix");
-                    let covering_clients: Vec<_> =
-                        has_covering.then(|| both_unit.clone()).into_iter().collect();
+                    let unit_only_name = format!("{client}_u");
+                    let prop_only_name = format!("{client}_p");
+                    let both_name = format!("{client}_both");
+                    let comb_name = format!("{client}_comb");
+                    let unit_only_prefixes =
+                        ClientPrefixes::from_contract::<&str, _>(&[], &[unit_only_name.as_str()])
+                            .expect("unit-only prefixes");
+                    let prop_only_prefixes =
+                        ClientPrefixes::from_contract::<&str, _>(&[], &[prop_only_name.as_str()])
+                            .expect("prop-only prefixes");
+                    let both_prefixes =
+                        ClientPrefixes::from_contract::<&str, _>(&[], &[both_name.as_str()])
+                            .expect("both prefixes");
+                    let comb_prefixes =
+                        ClientPrefixes::from_contract::<&str, _>(&[], &[comb_name.as_str()])
+                            .expect("comb prefixes");
+
+                    let mut clients = PrivateClients::new();
+                    clients
+                        .try_insert(
+                            unit_only_prefixes.clone(),
+                            PrivateClientCoverage {
+                                combined_covered: false,
+                                property_covered: false,
+                                unit_covered: true,
+                            },
+                        )
+                        .expect("unique");
+                    clients
+                        .try_insert(
+                            prop_only_prefixes.clone(),
+                            PrivateClientCoverage {
+                                combined_covered: false,
+                                property_covered: true,
+                                unit_covered: false,
+                            },
+                        )
+                        .expect("unique");
+                    if has_combined {
+                        clients
+                            .try_insert(
+                                comb_prefixes.clone(),
+                                PrivateClientCoverage {
+                                    combined_covered: true,
+                                    property_covered: false,
+                                    unit_covered: false,
+                                },
+                            )
+                            .expect("unique");
+                    }
+                    if has_covering {
+                        clients
+                            .try_insert(
+                                both_prefixes.clone(),
+                                PrivateClientCoverage {
+                                    combined_covered: true,
+                                    property_covered: true,
+                                    unit_covered: true,
+                                },
+                            )
+                            .expect("unique");
+                    }
+                    let covering_clients: Vec<_> = has_covering
+                        .then(|| both_prefixes.unit().clone())
+                        .into_iter()
+                        .collect();
                     let unit_clients = if has_covering {
-                        vec![both_unit.clone(), unit_only.clone()]
+                        vec![
+                            both_prefixes.unit().clone(),
+                            unit_only_prefixes.unit().clone(),
+                        ]
                     } else {
-                        vec![unit_only.clone()]
+                        vec![unit_only_prefixes.unit().clone()]
                     };
                     let property_clients = if has_covering {
-                        vec![both_prop.clone(), prop_only.clone()]
+                        vec![
+                            both_prefixes.property().clone(),
+                            prop_only_prefixes.property().clone(),
+                        ]
                     } else {
-                        vec![prop_only.clone()]
+                        vec![prop_only_prefixes.property().clone()]
                     };
                     let combined_present = has_covering || has_combined;
-                    let combined_clients: Vec<_> = if has_covering {
-                        vec![both_unit.clone(), comb_client.clone()]
+                    let combined_clients: Vec<_> = if has_covering && has_combined {
+                        vec![both_prefixes.unit().clone(), comb_prefixes.unit().clone()]
+                    } else if has_covering {
+                        vec![both_prefixes.unit().clone()]
                     } else if has_combined {
-                        vec![comb_client.clone()]
+                        vec![comb_prefixes.unit().clone()]
                     } else {
                         Vec::new()
                     };
                     let private_row = row_with(
                         start,
                         extra,
-                        CoverageDetail::Private {
-                            combined_clients: combined_clients.clone(),
-                            covering_clients: covering_clients.clone(),
-                            property_clients: property_clients.clone(),
-                            unit_clients: unit_clients.clone(),
-                        },
+                        CoverageDetail::Private { clients },
                     );
                     assert_eq!(
                         serde_json::to_value(&private_row).expect("serialize private"),
@@ -8602,15 +9086,42 @@ mod proptests {
                         })
                     );
 
-                    // Deterministic 4-vector witness exercising all four private client lists at once.
+                    // Deterministic lexicographical ordering across nested and root client prefixes.
+                    let nested = ClientPrefixes::from_contract(&[client.as_str()], &["sub"])
+                        .expect("nested prefixes");
+                    let root = ClientPrefixes::from_contract::<&str, _>(&[], &[client.as_str()])
+                        .expect("root prefixes");
+                    let mut nested_clients = PrivateClients::new();
+                    nested_clients
+                        .try_insert(
+                            root.clone(),
+                            PrivateClientCoverage {
+                                combined_covered: true,
+                                property_covered: true,
+                                unit_covered: true,
+                            },
+                        )
+                        .expect("unique root");
+                    nested_clients
+                        .try_insert(
+                            nested.clone(),
+                            PrivateClientCoverage {
+                                combined_covered: true,
+                                property_covered: true,
+                                unit_covered: true,
+                            },
+                        )
+                        .expect("unique nested");
+                    let mut expected_unit = vec![nested.unit().clone(), root.unit().clone()];
+                    expected_unit.sort();
+                    let mut expected_prop =
+                        vec![nested.property().clone(), root.property().clone()];
+                    expected_prop.sort();
                     let witness = row_with(
                         start,
                         extra,
                         CoverageDetail::Private {
-                            combined_clients: vec![both_unit.clone(), comb_client.clone()],
-                            covering_clients: vec![both_unit.clone()],
-                            property_clients: vec![both_prop.clone(), prop_only.clone()],
-                            unit_clients: vec![both_unit.clone(), unit_only.clone()],
+                            clients: nested_clients,
                         },
                     );
                     assert_eq!(
@@ -8624,12 +9135,147 @@ mod proptests {
                             "span_lines": [start, end],
                             "passed": true,
                             "combined_passed": true,
-                            "covering_clients": [&both_unit],
-                            "unit_clients": [&both_unit, &unit_only],
-                            "property_clients": [&both_prop, &prop_only],
-                            "combined_clients": [&both_unit, &comb_client],
+                            "covering_clients": expected_unit,
+                            "unit_clients": expected_unit,
+                            "property_clients": expected_prop,
+                            "combined_clients": expected_unit,
                         })
                     );
+                }
+            }
+        }
+    }
+
+    mod private_clients {
+        #![expect(clippy::expect_used, reason = "generated prefixes are valid")]
+
+        mod new {
+            use super::super::super::PrivateClients;
+            use proptest::prelude::*;
+            use proptest::test_runner::Config;
+
+            proptest! {
+                #![proptest_config(Config::with_cases(16))]
+                #[test]
+                fn always_starts_with_zero_covering_clients(_seed in any::<u8>()) {
+                    prop_assert_eq!(PrivateClients::new().covering_count(), 0);
+                }
+            }
+        }
+
+        mod try_insert {
+            use super::super::super::{PrivateClientCoverage, PrivateClients, PrivateClientsError};
+            use crate::selection::ClientPrefixes;
+            use proptest::prelude::*;
+            use proptest::test_runner::Config;
+
+            proptest! {
+                #![proptest_config(Config::with_cases(32))]
+                #[test]
+                fn rejects_generated_colliding_unit_or_property_prefixes(
+                    leaf in "[a-z]{1,6}",
+                    unit_covered in any::<bool>(),
+                    property_covered in any::<bool>(),
+                    combined_covered in any::<bool>(),
+                ) {
+                    let entry = PrivateClientCoverage {
+                        combined_covered,
+                        property_covered,
+                        unit_covered,
+                    };
+                    let root_u =
+                        ClientPrefixes::from_contract::<&str, _>(&[], &["tests", leaf.as_str()])
+                            .expect("root unit");
+                    let mod_u = ClientPrefixes::from_contract(&["tests"], &[leaf.as_str()])
+                        .expect("mod unit");
+                    let mut u_set = PrivateClients::new();
+                    prop_assert_eq!(u_set.try_insert(root_u, entry), Ok(()));
+                    prop_assert_eq!(
+                        u_set.try_insert(mod_u.clone(), entry),
+                        Err(PrivateClientsError::DuplicateUnitPrefix {
+                            prefix: mod_u.unit().clone(),
+                        })
+                    );
+
+                    let root_p = ClientPrefixes::from_contract::<&str, _>(
+                        &[],
+                        &["proptests", leaf.as_str()],
+                    )
+                    .expect("root prop");
+                    let mod_p = ClientPrefixes::from_contract(&["proptests"], &[leaf.as_str()])
+                        .expect("mod prop");
+                    let mut p_set = PrivateClients::new();
+                    prop_assert_eq!(p_set.try_insert(root_p, entry), Ok(()));
+                    prop_assert_eq!(
+                        p_set.try_insert(mod_p.clone(), entry),
+                        Err(PrivateClientsError::DuplicatePropertyPrefix {
+                            prefix: mod_p.property().clone(),
+                        })
+                    );
+                }
+            }
+        }
+
+        mod covering_count {
+            use super::super::super::{PrivateClientCoverage, PrivateClients};
+            use crate::selection::ClientPrefixes;
+            use proptest::collection::vec;
+            use proptest::prelude::*;
+            use proptest::test_runner::Config;
+
+            proptest! {
+                #![proptest_config(Config::with_cases(32))]
+                #[test]
+                fn matches_number_of_clients_covering_both_suites(
+                    flags in vec((any::<bool>(), any::<bool>(), any::<bool>()), 0..6),
+                ) {
+                    let mut set = PrivateClients::new();
+                    let mut expected: usize = 0;
+                    for (idx, (unit_covered, property_covered, combined_covered)) in
+                        flags.into_iter().enumerate()
+                    {
+                        let name = format!("c{idx}");
+                        let pfx = ClientPrefixes::from_contract::<&str, _>(&[], &[name.as_str()])
+                            .expect("pfx");
+                        set.try_insert(
+                            pfx,
+                            PrivateClientCoverage {
+                                combined_covered,
+                                property_covered,
+                                unit_covered,
+                            },
+                        )
+                        .expect("unique");
+                        if unit_covered && property_covered {
+                            expected = expected.checked_add(1).expect("bounded count");
+                        }
+                    }
+                    prop_assert_eq!(set.covering_count(), expected);
+                }
+            }
+        }
+    }
+
+    mod private_client_coverage {
+        mod covers_both {
+            use super::super::super::PrivateClientCoverage;
+            use proptest::prelude::*;
+            use proptest::test_runner::Config;
+
+            proptest! {
+                #![proptest_config(Config::with_cases(32))]
+                #[test]
+                fn matches_unit_and_property_conjunction(
+                    unit_covered in any::<bool>(),
+                    property_covered in any::<bool>(),
+                    combined_covered in any::<bool>(),
+                ) {
+                    let entry = PrivateClientCoverage {
+                        combined_covered,
+                        property_covered,
+                        unit_covered,
+                    };
+                    prop_assert_eq!(entry.covers_both(), unit_covered && property_covered);
                 }
             }
         }
@@ -9224,6 +9870,137 @@ mod proptests {
 
                 let full_jobs = collect_client_jobs(root, &spans, &items, false);
                 prop_assert_eq!(full_jobs.len(), 2);
+            }
+        }
+
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            #[expect(
+                clippy::expect_used,
+                reason = "generated lowercase stems produce valid client prefixes and JSON serialization is infallible"
+            )]
+            fn measure_private_item_derives_consistent_client_arrays_for_generated_clients(
+                stem in "[a-z]{1,6}",
+                include_both in any::<bool>(),
+                include_unit in any::<bool>(),
+                include_prop in any::<bool>(),
+                include_comb in any::<bool>(),
+            ) {
+                use super::super::{
+                    AxisCoverage, BTreeMap, ClientKey, ClientMetrics, FunctionHit, Metrics,
+                    measure_private_item,
+                };
+                use crate::workspace::TargetKey;
+                use serde_json::json;
+
+                let complete = Metrics {
+                    branches: AxisCoverage::try_new(0, 1).expect("branches"),
+                    function: FunctionHit::Hit,
+                    lines: AxisCoverage::try_new(0, 1).expect("lines"),
+                    regions: AxisCoverage::try_new(0, 1).expect("regions"),
+                };
+                let partial = Metrics {
+                    branches: AxisCoverage::try_new(1, 1).expect("branches"),
+                    function: FunctionHit::Hit,
+                    lines: AxisCoverage::try_new(1, 1).expect("lines"),
+                    regions: AxisCoverage::try_new(1, 1).expect("regions"),
+                };
+                let metrics_for = |unit_ok: bool, prop_ok: bool, comb_ok: bool| ClientMetrics {
+                    combined: Some(vec![if comb_ok { complete } else { partial }]),
+                    property: (
+                        Vec::new(),
+                        Some(vec![if prop_ok { complete } else { partial }]),
+                    ),
+                    property_collapsed: Vec::new(),
+                    unit: (
+                        Vec::new(),
+                        Some(vec![if unit_ok { complete } else { partial }]),
+                    ),
+                    unit_collapsed: Vec::new(),
+                };
+
+                let root = Path::new("/repo");
+                let pkg = PackageName::try_new("pkg".to_owned()).expect("pkg");
+                let tgt = TargetName::try_new("pkg".to_owned()).expect("tgt");
+                let file =
+                    super::super::SourcePath::try_new("src/lib.rs".to_owned()).expect("file");
+                let id = FunctionIdentity::try_new("helper".to_owned()).expect("id");
+                let names = [
+                    format!("{stem}_both"),
+                    format!("{stem}_unit"),
+                    format!("{stem}_prop"),
+                    format!("{stem}_comb"),
+                    format!("{stem}_none"),
+                ];
+                let flags = [
+                    (include_both, include_both, include_both),
+                    (include_unit, false, false),
+                    (false, include_prop, false),
+                    (false, false, include_comb),
+                    (false, false, false),
+                ];
+                let mut clients = Vec::new();
+                let mut cache = BTreeMap::new();
+                let mut expected_covering = Vec::new();
+                let mut expected_unit = Vec::new();
+                let mut expected_prop = Vec::new();
+                let mut expected_comb = Vec::new();
+                for (name, (unit_ok, prop_ok, comb_ok)) in names.iter().zip(flags) {
+                    let prefixes =
+                        ClientPrefixes::from_contract::<&str, _>(&[], &[name.as_str()])
+                            .expect("client prefixes");
+                    if unit_ok && prop_ok {
+                        expected_covering.push(prefixes.unit().as_inner().clone());
+                    }
+                    if unit_ok {
+                        expected_unit.push(prefixes.unit().as_inner().clone());
+                    }
+                    if prop_ok {
+                        expected_prop.push(prefixes.property().as_inner().clone());
+                    }
+                    if comb_ok {
+                        expected_comb.push(prefixes.unit().as_inner().clone());
+                    }
+                    cache.insert(
+                        ClientKey {
+                            file: root.join(&file),
+                            prefixes: prefixes.clone(),
+                            target: TargetKey::new(pkg.clone(), TargetKind::Lib, tgt.clone()),
+                        },
+                        metrics_for(unit_ok, prop_ok, comb_ok),
+                    );
+                    clients.push(prefixes);
+                }
+
+                let suites = OwnerSuites::Private(clients.clone());
+                let source = "fn helper() {}\n";
+                let item = TargetItem {
+                    external_targets: ExternalTestTargets::default(),
+                    file: &file,
+                    identity: &id,
+                    package: &pkg,
+                    source,
+                    span: FunctionSpan::new(0, source.len()).expect("span"),
+                    suites: &suites,
+                    target_kind: TargetKind::Lib,
+                    target_name: &tgt,
+                };
+                let measured = measure_private_item(root, &item, &clients, 0, &cache)
+                    .expect("measure private item");
+                let mut reversed_with_dup: Vec<_> = clients.iter().rev().cloned().collect();
+                reversed_with_dup.push(clients.first().expect("first client").clone());
+                let measured_deduped =
+                    measure_private_item(root, &item, &reversed_with_dup, 0, &cache)
+                        .expect("measure reversed private item");
+                prop_assert_eq!(&measured_deduped, &measured);
+                prop_assert_eq!(measured.passed(), include_both);
+                prop_assert_eq!(measured.combined_passed(), include_both || include_comb);
+                let wire = serde_json::to_value(&measured).expect("serialize measured row");
+                prop_assert_eq!(wire.get("covering_clients"), Some(&json!(expected_covering)));
+                prop_assert_eq!(wire.get("unit_clients"), Some(&json!(expected_unit)));
+                prop_assert_eq!(wire.get("property_clients"), Some(&json!(expected_prop)));
+                prop_assert_eq!(wire.get("combined_clients"), Some(&json!(expected_comb)));
             }
         }
     }
