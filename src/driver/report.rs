@@ -1,6 +1,7 @@
 //! Typed run-report primitives and models produced by foreground verification.
 
 use crate::workspace::NonProductionReason;
+use core::fmt::{self, Display};
 use core::num::NonZeroUsize;
 use std::path::PathBuf;
 
@@ -25,6 +26,13 @@ impl SkipReason {
             Self::NonProduction(reason) => reason.as_str(),
             Self::NonWorkspaceCargoManifest => "non-workspace Cargo manifest",
         }
+    }
+}
+
+impl Display for SkipReason {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -79,6 +87,19 @@ mod tests {
             fn returns_exact_stable_label_for_every_variant() {
                 for (reason, expected) in ALL {
                     assert_eq!(reason.as_str(), expected);
+                }
+            }
+        }
+
+        mod display {
+            mod fmt {
+                use super::super::ALL;
+
+                #[test]
+                fn formats_each_variant_with_its_stable_label() {
+                    for (reason, expected) in ALL {
+                        assert_eq!(reason.to_string(), expected);
+                    }
                 }
             }
         }
@@ -137,6 +158,27 @@ mod proptests {
                             format!("{prefix}:{}", reason.as_str()),
                             format!("{prefix}:{expected}")
                         );
+                    }
+                }
+            }
+        }
+
+        mod display {
+            mod fmt {
+                use super::super::{ALL, config};
+                use proptest::prelude::*;
+
+                proptest! {
+                    #![proptest_config(config())]
+                    #[test]
+                    fn matches_as_str_for_every_variant(prefix in "[a-z]{1,8}") {
+                        for (reason, expected) in ALL {
+                            prop_assert_eq!(reason.to_string(), expected);
+                            prop_assert_eq!(
+                                format!("{prefix}:{reason}"),
+                                format!("{prefix}:{expected}")
+                            );
+                        }
                     }
                 }
             }
