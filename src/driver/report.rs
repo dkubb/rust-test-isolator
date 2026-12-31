@@ -1,9 +1,13 @@
 //! Typed run-report primitives and models produced by foreground verification.
 
-use crate::workspace::NonProductionReason;
+use crate::mutation::MutantId;
+use crate::selection::FunctionIdentity;
+use crate::workspace::{NonProductionReason, SourcePath};
+use crate::{CheckEvidence, PropertyOutcome, UnitOutcome};
 use core::fmt::{self, Display};
 use core::num::NonZeroUsize;
 use serde::{Serialize, Serializer};
+use serde_json::Value;
 use std::path::PathBuf;
 
 /// Closed classification explaining why diff scoping skipped a non-production file.
@@ -65,8 +69,229 @@ pub struct SourceLocation {
     pub line: NonZeroUsize,
 }
 
+/// Corroborated mutation observation recorded in a run report.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MutantReport {
+    /// Verifier diagnostic, suite witness, or lint evidence payload.
+    pub detail: Value,
+    /// Typed oracle evidence from which closure, outcome, and suite labels derive.
+    pub evidence: CheckEvidence,
+    /// Workspace-relative source file mutated.
+    pub file: SourcePath,
+    /// Source-level qualified function identity owning the mutation.
+    pub function: FunctionIdentity,
+    /// Runner-assigned mutation identifier.
+    pub id: MutantId,
+    /// 1-based line and column of the mutation span when decoded from working source.
+    pub location: Option<SourceLocation>,
+    /// Original UTF-8 source fragment replaced by this mutation.
+    pub original: String,
+    /// Replacement UTF-8 source fragment applied by this mutation.
+    pub replacement: String,
+}
+
+impl MutantReport {
+    /// Whether this mutation's evidence closes the mutant.
+    #[inline]
+    #[must_use]
+    pub const fn closed(&self) -> bool {
+        self.evidence.closed()
+    }
+
+    /// Public outcome label projected from this mutation's typed evidence.
+    #[inline]
+    #[must_use]
+    pub const fn outcome(&self) -> &'static str {
+        self.evidence.report_labels().0
+    }
+}
+
+impl Serialize for MutantReport {
+    #[inline]
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        #[derive(Serialize)]
+        struct Wire<'row> {
+            id: &'row MutantId,
+            file: &'row SourcePath,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            line: Option<usize>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            column: Option<usize>,
+            function: &'row FunctionIdentity,
+            original: &'row str,
+            replacement: &'row str,
+            outcome: &'static str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            unit: Option<UnitOutcome>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            property: Option<PropertyOutcome>,
+            closed: bool,
+            evidence: CheckEvidence,
+            detail: &'row Value,
+        }
+
+        let (outcome, suites) = self.evidence.report_labels();
+        Wire {
+            id: &self.id,
+            file: &self.file,
+            line: self.location.map(|loc| loc.line.get()),
+            column: self.location.map(|loc| loc.column.get()),
+            function: &self.function,
+            original: &self.original,
+            replacement: &self.replacement,
+            outcome,
+            unit: suites.map(|(unit, _)| unit),
+            property: suites.map(|(_, property)| property),
+            closed: self.evidence.closed(),
+            evidence: self.evidence,
+            detail: &self.detail,
+        }
+        .serialize(serializer)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    mod mutant_report {
+        #![expect(
+            clippy::expect_used,
+            reason = "fixed test identifiers and locations are valid and JSON serialization is infallible"
+        )]
+        use super::super::{MutantReport, SourceLocation};
+        use crate::mutation::MutantId;
+        use crate::selection::FunctionIdentity;
+        use crate::workspace::SourcePath;
+        use crate::{CheckEvidence, PropertyOutcome, UnitOutcome};
+        use core::num::NonZeroUsize;
+        use serde_json::{Value, json};
+
+        fn sample_row(
+            evidence: CheckEvidence,
+            location: Option<SourceLocation>,
+            detail: Value,
+        ) -> MutantReport {
+            MutantReport {
+                detail,
+                evidence,
+                file: SourcePath::try_new("src/lib.rs".to_owned()).expect("valid path"),
+                function: FunctionIdentity::try_new("pkg::check".to_owned()).expect("valid fn"),
+                id: MutantId::try_new("m-1".to_owned()).expect("valid mutant id"),
+                location,
+                original: ">".to_owned(),
+                replacement: ">=".to_owned(),
+            }
+        }
+
+        mod closed {
+            use super::{CheckEvidence, PropertyOutcome, UnitOutcome, json, sample_row};
+
+            #[test]
+            fn derives_closure_from_evidence() {
+                for (evidence, expected) in [
+                    (CheckEvidence::Proof, true),
+                    (CheckEvidence::Structure, true),
+                    (CheckEvidence::EquivalentByLint, true),
+                    (CheckEvidence::Open, false),
+                    (
+                        CheckEvidence::Suites(UnitOutcome::Killed, PropertyOutcome::Killed),
+                        true,
+                    ),
+                    (
+                        CheckEvidence::Suites(UnitOutcome::Killed, PropertyOutcome::Survived),
+                        false,
+                    ),
+                    (
+                        CheckEvidence::Suites(UnitOutcome::Survived, PropertyOutcome::Killed),
+                        false,
+                    ),
+                    (
+                        CheckEvidence::Suites(UnitOutcome::Survived, PropertyOutcome::Survived),
+                        false,
+                    ),
+                ] {
+                    assert_eq!(sample_row(evidence, None, json!("ok")).closed(), expected);
+                }
+            }
+        }
+
+        mod outcome {
+            use super::{CheckEvidence, PropertyOutcome, UnitOutcome, json, sample_row};
+
+            #[test]
+            fn derives_outcome_label_from_evidence() {
+                for (evidence, expected) in [
+                    (CheckEvidence::EquivalentByLint, "equivalent_by_lint"),
+                    (CheckEvidence::Open, "open"),
+                    (CheckEvidence::Proof, "proof"),
+                    (CheckEvidence::Structure, "structure"),
+                    (
+                        CheckEvidence::Suites(UnitOutcome::Killed, PropertyOutcome::Survived),
+                        "suites",
+                    ),
+                ] {
+                    assert_eq!(sample_row(evidence, None, json!("ok")).outcome(), expected);
+                }
+            }
+        }
+
+        mod serialize {
+            use super::{
+                CheckEvidence, NonZeroUsize, PropertyOutcome, SourceLocation, UnitOutcome, json,
+                sample_row,
+            };
+
+            #[test]
+            fn serializes_optional_location_and_suite_labels_with_exact_wire_keys() {
+                let line = NonZeroUsize::new(12).expect("12 > 0");
+                let column = NonZeroUsize::new(9).expect("9 > 0");
+                let suite_row = sample_row(
+                    CheckEvidence::Suites(UnitOutcome::Killed, PropertyOutcome::Survived),
+                    Some(SourceLocation { column, line }),
+                    json!({"unit": "ok"}),
+                );
+                let line_wire: usize = 12;
+                let col_wire: usize = 9;
+                assert_eq!(
+                    serde_json::to_value(&suite_row).expect("serialize suite row"),
+                    json!({
+                        "id": "m-1",
+                        "file": "src/lib.rs",
+                        "line": line_wire,
+                        "column": col_wire,
+                        "function": "pkg::check",
+                        "original": ">",
+                        "replacement": ">=",
+                        "outcome": "suites",
+                        "unit": "killed",
+                        "property": "survived",
+                        "closed": false,
+                        "evidence": {"suites": ["killed", "survived"]},
+                        "detail": {"unit": "ok"},
+                    })
+                );
+
+                let proof_row = sample_row(CheckEvidence::Proof, None, json!("verus failed"));
+                assert_eq!(
+                    serde_json::to_value(&proof_row).expect("serialize proof row"),
+                    json!({
+                        "id": "m-1",
+                        "file": "src/lib.rs",
+                        "function": "pkg::check",
+                        "original": ">",
+                        "replacement": ">=",
+                        "outcome": "proof",
+                        "closed": true,
+                        "evidence": "proof",
+                        "detail": "verus failed",
+                    })
+                );
+            }
+        }
+    }
+
     mod skip_reason {
         use super::super::{SkipReason, SkippedFile};
         use crate::workspace::NonProductionReason;
@@ -147,6 +372,178 @@ mod tests {
 
 #[cfg(test)]
 mod proptests {
+    mod mutant_report {
+        #![expect(
+            clippy::expect_used,
+            reason = "generated identifiers and non-zero locations are valid and JSON serialization is infallible"
+        )]
+        use super::super::{MutantReport, SourceLocation};
+        use crate::mutation::MutantId;
+        use crate::selection::FunctionIdentity;
+        use crate::workspace::SourcePath;
+        use crate::{CheckEvidence, PropertyOutcome, UnitOutcome};
+        use core::num::NonZeroUsize;
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, FileFailurePersistence};
+        use serde_json::json;
+
+        fn config() -> Config {
+            Config {
+                cases: 24,
+                failure_persistence: Some(Box::new(FileFailurePersistence::Direct(
+                    "proptest-regressions/lib.txt",
+                ))),
+                ..Config::default()
+            }
+        }
+
+        fn sample_row(
+            id: &str,
+            evidence: CheckEvidence,
+            location: Option<SourceLocation>,
+        ) -> MutantReport {
+            MutantReport {
+                detail: json!("witness"),
+                evidence,
+                file: SourcePath::try_new("src/lib.rs".to_owned()).expect("valid path"),
+                function: FunctionIdentity::try_new("pkg::check".to_owned()).expect("valid fn"),
+                id: MutantId::try_new(id.to_owned()).expect("valid id"),
+                location,
+                original: ">".to_owned(),
+                replacement: ">=".to_owned(),
+            }
+        }
+
+        mod closed {
+            use super::{
+                CheckEvidence, PropertyOutcome, UnitOutcome, any, config, prop_assert_eq, proptest,
+                sample_row,
+            };
+
+            proptest! {
+                #![proptest_config(config())]
+                #[test]
+                fn matches_evidence_closed_across_all_variants(
+                    id in "[a-z][a-z0-9-]{0,8}",
+                    unit in any::<UnitOutcome>(),
+                    property in any::<PropertyOutcome>(),
+                ) {
+                    for evidence in [
+                        CheckEvidence::EquivalentByLint,
+                        CheckEvidence::Open,
+                        CheckEvidence::Proof,
+                        CheckEvidence::Structure,
+                        CheckEvidence::Suites(unit, property),
+                    ] {
+                        prop_assert_eq!(
+                            sample_row(&id, evidence, None).closed(),
+                            evidence.closed()
+                        );
+                    }
+                }
+            }
+        }
+
+        mod outcome {
+            use super::{
+                CheckEvidence, PropertyOutcome, UnitOutcome, any, config, prop_assert_eq, proptest,
+                sample_row,
+            };
+
+            proptest! {
+                #![proptest_config(config())]
+                #[test]
+                fn matches_evidence_outcome_across_all_variants(
+                    id in "[a-z][a-z0-9-]{0,8}",
+                    unit in any::<UnitOutcome>(),
+                    property in any::<PropertyOutcome>(),
+                ) {
+                    for evidence in [
+                        CheckEvidence::EquivalentByLint,
+                        CheckEvidence::Open,
+                        CheckEvidence::Proof,
+                        CheckEvidence::Structure,
+                        CheckEvidence::Suites(unit, property),
+                    ] {
+                        prop_assert_eq!(
+                            sample_row(&id, evidence, None).outcome(),
+                            evidence.report_labels().0
+                        );
+                    }
+                }
+            }
+        }
+
+        mod serialize {
+            use super::{
+                CheckEvidence, NonZeroUsize, PropertyOutcome, SourceLocation, UnitOutcome, any,
+                config, json, prop_assert_eq, proptest, sample_row,
+            };
+
+            const ONE: usize = 1;
+            const MAX_LINE: usize = 500;
+            const MAX_COLUMN: usize = 120;
+
+            proptest! {
+                #![proptest_config(config())]
+                #[test]
+                fn emits_consistent_derived_fields_and_optional_location(
+                    id in "[a-z][a-z0-9-]{0,8}",
+                    line in ONE..MAX_LINE,
+                    column in ONE..MAX_COLUMN,
+                    has_loc in any::<bool>(),
+                    unit in any::<UnitOutcome>(),
+                    property in any::<PropertyOutcome>(),
+                ) {
+                    let location = has_loc.then(|| SourceLocation {
+                        column: NonZeroUsize::new(column).expect("column >= 1"),
+                        line: NonZeroUsize::new(line).expect("line >= 1"),
+                    });
+                    let evidence = CheckEvidence::Suites(unit, property);
+                    let row = sample_row(&id, evidence, location);
+                    let mut expected = json!({
+                        "id": id,
+                        "file": "src/lib.rs",
+                        "function": "pkg::check",
+                        "original": ">",
+                        "replacement": ">=",
+                        "outcome": "suites",
+                        "unit": unit,
+                        "property": property,
+                        "closed": evidence.closed(),
+                        "evidence": evidence,
+                        "detail": "witness",
+                    });
+                    if has_loc {
+                        let obj = expected.as_object_mut().expect("object");
+                        drop(obj.insert("line".to_owned(), json!(line)));
+                        drop(obj.insert("column".to_owned(), json!(column)));
+                    }
+                    prop_assert_eq!(
+                        serde_json::to_value(&row).expect("serialize suite row"),
+                        expected
+                    );
+
+                    let proof_row = sample_row(&id, CheckEvidence::Proof, None);
+                    prop_assert_eq!(
+                        serde_json::to_value(&proof_row).expect("serialize proof row"),
+                        json!({
+                            "id": id,
+                            "file": "src/lib.rs",
+                            "function": "pkg::check",
+                            "original": ">",
+                            "replacement": ">=",
+                            "outcome": "proof",
+                            "closed": true,
+                            "evidence": "proof",
+                            "detail": "witness",
+                        })
+                    );
+                }
+            }
+        }
+    }
+
     mod skip_reason {
         use super::super::{SkipReason, SkippedFile};
         use crate::workspace::NonProductionReason;
