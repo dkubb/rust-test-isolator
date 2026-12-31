@@ -381,6 +381,134 @@ mod baseline {
             "expected StaleClaim variant for M1",
         )
     }
+
+    #[test]
+    fn interrupts_equivalent_lint_command_without_spawning_when_latched() -> TestResult {
+        use crate::checkout::CheckoutError;
+        use crate::equivalent::{EquivalentError, Invocation, run_with_interrupt};
+        use core::sync::atomic::AtomicBool;
+        use std::path::Path;
+
+        let dir = tempfile::tempdir()?;
+        let marker = dir.path().join("should-not-run");
+        let invocation = Invocation {
+            arguments: vec![
+                String::from("-c"),
+                String::from(": > \"$1\""),
+                String::from("_"),
+                marker.to_string_lossy().into_owned(),
+            ],
+            dylint_flags: None,
+        };
+        let latched = AtomicBool::new(true);
+        let outcome = run_with_interrupt(
+            dir.path(),
+            Path::new("/bin/sh"),
+            dir.path(),
+            "interrupted",
+            &invocation,
+            Some(&latched),
+        );
+        ensure(
+            matches!(
+                outcome,
+                Err(EquivalentError::Checkout(CheckoutError::Interrupted))
+            ),
+            "latched interrupt must fail closed with CheckoutError::Interrupted",
+        )?;
+        ensure(
+            !marker.exists(),
+            "command must not execute when interrupted",
+        )
+    }
+
+    #[test]
+    fn public_baseline_inherits_caller_process_group_on_sigterm() -> TestResult {
+        super::super::test_support::assert_public_sigterm_terminates_cargo(
+            "equivalent::test_support::probe_public_baseline_inherits_caller_process_group",
+        )
+    }
+}
+
+mod baseline_with_interrupt {
+    use super::super::EquivalentError;
+    use super::super::test_support::{TestResult, Trial, ensure};
+    use crate::checkout::CheckoutError;
+    use core::sync::atomic::AtomicBool;
+    use serde_json::json;
+    use std::fs;
+
+    #[test]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "JSON field lookup returns null for absent fields"
+    )]
+    fn forwards_latched_interrupt_and_enforces_baseline_contract() -> TestResult {
+        let trial = Trial::new()?;
+        trial.reply(&[trial.artifact()], 0, true)?;
+        let err = trial.baseline_with_interrupt(&AtomicBool::new(true));
+        ensure(
+            matches!(
+                err,
+                Err(EquivalentError::Checkout(CheckoutError::Interrupted))
+            ),
+            "latched baseline_with_interrupt must return CheckoutError::Interrupted",
+        )?;
+        ensure(
+            !trial
+                .root()
+                .join("evidence/M1.policy-original.json")
+                .exists(),
+            "interrupted baseline must not write baseline receipt",
+        )?;
+        let unlatched = AtomicBool::new(false);
+        trial.baseline_with_interrupt(&unlatched)?;
+        ensure(
+            trial
+                .root()
+                .join("evidence/M1.policy-original.json")
+                .exists(),
+            "unlatched baseline_with_interrupt must write baseline receipt",
+        )?;
+
+        let mut no_manifest = trial.artifact();
+        no_manifest["manifest_path"] = json!(null);
+        trial.reply(&[no_manifest], 0, true)?;
+        ensure(
+            matches!(
+                trial.baseline_with_interrupt(&unlatched),
+                Err(EquivalentError::MissingCargoManifestPath)
+            ),
+            "missing manifest_path must return MissingCargoManifestPath",
+        )?;
+
+        let mut no_pkg = trial.artifact();
+        no_pkg["package_id"] = json!(null);
+        trial.reply(&[no_pkg], 0, true)?;
+        ensure(
+            matches!(
+                trial.baseline_with_interrupt(&unlatched),
+                Err(EquivalentError::MissingCargoPackageId)
+            ),
+            "missing package_id must return MissingCargoPackageId",
+        )?;
+
+        trial.reply(&[], 0, true)?;
+        ensure(
+            matches!(
+                trial.baseline_with_interrupt(&unlatched),
+                Err(EquivalentError::AmbiguousOrAbsentPackage)
+            ),
+            "absent package must return AmbiguousOrAbsentPackage",
+        )?;
+
+        fs::write(
+            trial.root().join(".rti-equivalents.toml"),
+            "equivalent=[]\n",
+        )?;
+        trial.baseline_with_interrupt(&unlatched)?;
+        Ok(())
+    }
 }
 
 mod check {

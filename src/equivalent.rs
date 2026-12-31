@@ -23,18 +23,20 @@
 extern crate alloc;
 
 use crate::checkout::{CheckoutError, GitBlobId, GitBlobIdError};
+use crate::execution::{SubprocessError, output_checked};
 use crate::mutation::{CandidateError, Challenge, MutantId, build_substitution};
 use crate::workspace::{SourcePath, TargetKind};
 use crate::{NonBlankText, SourceSubstitution};
 use alloc::collections::BTreeMap;
 use alloc::string::FromUtf8Error;
 use core::str::{self, Utf8Error};
+use core::sync::atomic::AtomicBool;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 use toml::de::Error as TomlDeError;
 
 /// Failure validating, baselining, checking, or replaying equivalence policy claims.
@@ -398,6 +400,21 @@ fn parse_policies(document: &str) -> Result<Vec<Rule>, EquivalentError> {
     raw.equivalent.into_iter().map(Rule::try_from).collect()
 }
 
+/// Run one equivalence-policy subprocess, forwarding outer interrupts when supplied or inheriting
+/// the caller's process group when invoked from standalone public APIs.
+fn run_equivalent_command(
+    command: &mut Command,
+    interrupted: Option<&AtomicBool>,
+) -> Result<Output, EquivalentError> {
+    let Some(flag) = interrupted else {
+        return Ok(command.output()?);
+    };
+    output_checked(command, flag).map_err(|err| match err {
+        SubprocessError::Interrupted => EquivalentError::Checkout(CheckoutError::Interrupted),
+        SubprocessError::Io(io_err) => EquivalentError::Io(io_err),
+    })
+}
+
 /// Identify the literal bytes using the repository’s Git object format.
 fn blob(root: &Path, path: &Path) -> Result<GitBlobId, EquivalentError> {
     use crate::checkout::git_command;
@@ -584,22 +601,21 @@ struct Run {
     records: Vec<Value>,
 }
 
-/// Retain raw output and require a completed Cargo invocation.
-fn run(
+/// Retain raw output and require a completed Cargo invocation, optionally forwarding outer interrupts.
+fn run_with_interrupt(
     root: &Path,
     cargo: &Path,
     dir: &Path,
     stem: &str,
     invocation: &Invocation,
+    interrupted: Option<&AtomicBool>,
 ) -> Result<Run, EquivalentError> {
     let mut command = Command::new(cargo);
     if let Some(flags) = invocation.dylint_flags.as_deref() {
         command.env("DYLINT_RUSTFLAGS", flags);
     }
-    let output = command
-        .current_dir(root)
-        .args(&invocation.arguments)
-        .output()?;
+    command.current_dir(root).args(&invocation.arguments);
+    let output = run_equivalent_command(&mut command, interrupted)?;
     fs::write(dir.join(format!("{stem}.stdout")), &output.stdout)?;
     fs::write(dir.join(format!("{stem}.stderr")), &output.stderr)?;
     let code = output
@@ -645,21 +661,18 @@ fn diagnostic(record: &Value) -> bool {
     record["reason"] == "compiler-message" && record["message"]["level"] == "error"
 }
 
-/// Establish the approved tool, package and configuration on the original source.
-///
-/// # Errors
-///
-/// Returns [`EquivalentError`] if the policy or original lint build cannot be validated.
-#[inline]
+/// Establish the approved tool, package and configuration on the original source, optionally
+/// forwarding outer interrupts from the execution boundary.
 #[expect(
     clippy::indexing_slicing,
     reason = "JSON field lookup returns null for absent fields"
 )]
-pub fn baseline(
+fn baseline_impl(
     root: &Path,
     cargo: &Path,
     output: &Path,
     item: &Challenge,
+    interrupted: Option<&AtomicBool>,
 ) -> Result<(), EquivalentError> {
     let Some(rule) = policy(root, item)? else {
         return Ok(());
@@ -670,7 +683,7 @@ pub fn baseline(
     let args = invocation(&rule, item)?;
     let config = configuration(root, &rule, &args)?;
     let stem = format!("{}.policy-original", rule.id);
-    let checked = run(root, cargo, output, &stem, &args)?;
+    let checked = run_with_interrupt(root, cargo, output, &stem, &args, interrupted)?;
     let lint_code = rule.lint.code();
     if checked.code != SUCCESS
         || checked.records.iter().any(|record| {
@@ -714,6 +727,37 @@ pub fn baseline(
         serde_json::to_vec(&json!({"package_id":package, "configuration":config}))?,
     )?;
     Ok(())
+}
+
+/// Establish the approved tool, package and configuration on the original source using an
+/// explicit outer-interruption latch supplied by the execution boundary.
+///
+/// # Errors
+///
+/// Returns [`EquivalentError`] if the policy or original lint build cannot be validated or was interrupted.
+pub(crate) fn baseline_with_interrupt(
+    root: &Path,
+    cargo: &Path,
+    output: &Path,
+    item: &Challenge,
+    interrupted: &AtomicBool,
+) -> Result<(), EquivalentError> {
+    baseline_impl(root, cargo, output, item, Some(interrupted))
+}
+
+/// Establish the approved tool, package and configuration on the original source.
+///
+/// # Errors
+///
+/// Returns [`EquivalentError`] if the policy or original lint build cannot be validated.
+#[inline]
+pub fn baseline(
+    root: &Path,
+    cargo: &Path,
+    output: &Path,
+    item: &Challenge,
+) -> Result<(), EquivalentError> {
+    baseline_impl(root, cargo, output, item, None)
 }
 
 /// Check the primary diagnostic span against the changed bytes in the selected file.
@@ -822,7 +866,7 @@ pub fn check(
         return Err(EquivalentError::AppliedSourceDiffers { id: id.clone() });
     }
     let stem = format!("{id}.policy-mutant");
-    let checked = run(root, cargo, output, &stem, &args)?;
+    let checked = run_with_interrupt(root, cargo, output, &stem, &args, None)?;
     let errors: Vec<_> = checked
         .records
         .iter()

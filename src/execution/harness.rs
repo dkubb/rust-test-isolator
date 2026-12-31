@@ -1226,6 +1226,23 @@ fn run_mutant_suites(
     Ok((unit, property))
 }
 
+/// Establish equivalence baseline evidence using the execution boundary's interrupt latch.
+fn baseline_equivalent(
+    cargo: &Path,
+    campaign: &Campaign,
+    item: &Challenge,
+) -> Result<(), ExecutionError> {
+    let interrupted = checkout::arm_interrupts()?;
+    equivalent::baseline_with_interrupt(
+        &campaign.root,
+        cargo,
+        &campaign.output,
+        item,
+        interrupted,
+    )?;
+    Ok(())
+}
+
 /// Execute both independent suites for one applied mutant and publish its verdict receipt.
 fn check_mutant(
     cargo: &Path,
@@ -1467,7 +1484,7 @@ fn worker_baseline_target_group(
             .join(format!("{id}.policy-original.json"))
             .try_exists()?
         {
-            equivalent::baseline(&campaign.root, cargo, &campaign.output, item)?;
+            baseline_equivalent(cargo, campaign, item)?;
         }
         let unit = resolve_worker_suite(
             cargo,
@@ -1688,7 +1705,7 @@ fn baseline_target_group(
     let mut externals: BTreeMap<ExternalTestTarget, ExternalBaseline> = BTreeMap::new();
     let mut scopes = Vec::new();
     for item in items {
-        equivalent::baseline(&campaign.root, cargo, &campaign.output, item)?;
+        baseline_equivalent(cargo, campaign, item)?;
         let (unit, unit_target) = resolve_baseline_suite(
             cargo,
             campaign,
@@ -2849,6 +2866,81 @@ cat artifacts
         ));
         assert!(!marker.exists());
     }
+
+    /// Construct a minimal Git repository, policy file, campaign, and challenge for equivalence
+    /// wrapper SIGTERM probes.
+    fn equivalent_probe_fixture(
+        dir: &Path,
+        cargo_marker: &Path,
+    ) -> (super::PathBuf, Campaign, Challenge) {
+        use crate::checkout::GitTreeId;
+        use crate::test_support::write_test_executable;
+        use crate::workspace::SourcePath;
+
+        fs::create_dir_all(dir.join("src")).expect("src");
+        fs::create_dir_all(dir.join("evidence")).expect("evidence");
+        fs::write(dir.join("Cargo.toml"), "[package]\nname = 'subject'\n").expect("Cargo.toml");
+        fs::write(dir.join("src/lib.rs"), "prefix abc suffix").expect("src/lib.rs");
+        git(dir, &["init", "--quiet"]);
+        let blob = git(dir, &["hash-object", "--no-filters", "--", "src/lib.rs"]);
+        let policy = format!(
+            "[[equivalent]]\nid='M1'\nfile='src/lib.rs'\nsource_blob='{blob}'\nstart=7\noriginal='abc'\nreplacement='aXc'\njustification='probe justification'\nlint='clippy::bool_comparison'\n"
+        );
+        fs::write(dir.join(".rti-equivalents.toml"), policy).expect("policy");
+        git(dir, &["add", "."]);
+        let tree = GitTreeId::try_new(git(dir, &["write-tree"])).expect("tree");
+        let fake_cargo = dir.join("fake-cargo");
+        write_test_executable(
+            &fake_cargo,
+            &format!("#!/bin/sh\n: > '{}'\nexit 1\n", cargo_marker.display()),
+        )
+        .expect("fake cargo");
+        let start: usize = 7;
+        let end: usize = 10;
+        let challenge = Challenge {
+            candidate: Candidate {
+                id: MutantId::try_new(String::from("M1")).expect("id"),
+                campaign: MutationCampaign::Rust,
+                package: PackageName::try_new(String::from("subject")).expect("pkg"),
+                file: SourcePath::try_new(String::from("src/lib.rs")).expect("path"),
+                function: Some(String::from("f")),
+                substitution: fixture_substitution(start, end, "abc", "aXc"),
+            },
+            external_property: None,
+            external_unit: None,
+            target_kind: super::TargetKind::Lib,
+            target_name: TargetName::try_new(String::from("subject")).expect("target"),
+            unit_prefixes: Vec::new(),
+            property_prefixes: Vec::new(),
+            verus_verified: false,
+        };
+        let campaign = Campaign {
+            root: dir.to_path_buf(),
+            tree,
+            output: dir.join("evidence"),
+            selected: vec![challenge.clone()],
+        };
+        (fake_cargo, campaign, challenge)
+    }
+
+    #[test]
+    #[ignore = "invoked in a subprocess by baseline_equivalent SIGTERM forwarding tests"]
+    fn assert_baseline_equivalent_forwards_sigterm() {
+        use super::{CheckoutError, ExecutionError, baseline_equivalent};
+        use crate::equivalent::EquivalentError;
+
+        latch_real_sigterm();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("cargo-ran");
+        let (cargo, campaign, challenge) = equivalent_probe_fixture(dir.path(), &marker);
+        let err = baseline_equivalent(&cargo, &campaign, &challenge)
+            .expect_err("real SIGTERM must abort production baseline_equivalent");
+        assert!(matches!(
+            err,
+            ExecutionError::Equivalent(EquivalentError::Checkout(CheckoutError::Interrupted))
+        ));
+        assert!(!marker.exists());
+    }
 }
 
 #[cfg(test)]
@@ -3506,6 +3598,13 @@ mod tests {
 
             super::super::test_support::run_ignored_probe(
                 "execution::harness::test_support::assert_listing_forwards_sigterm",
+            );
+        }
+
+        #[test]
+        fn baseline_equivalent_forwards_sigterm() {
+            super::super::test_support::run_ignored_probe(
+                "execution::harness::test_support::assert_baseline_equivalent_forwards_sigterm",
             );
         }
     }
@@ -4299,6 +4398,13 @@ mod proptests {
 
                 super::super::test_support::run_ignored_probe(
                     "execution::harness::test_support::assert_listing_forwards_sigterm",
+                );
+            }
+
+            #[test]
+            fn baseline_equivalent_forwards_sigterm(_dummy in Just(())) {
+                super::super::test_support::run_ignored_probe(
+                    "execution::harness::test_support::assert_baseline_equivalent_forwards_sigterm",
                 );
             }
         }

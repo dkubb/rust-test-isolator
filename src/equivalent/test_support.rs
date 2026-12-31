@@ -1,11 +1,12 @@
 //! Drive public policy checks against controlled Cargo JSON in a real temporary checkout.
 
 use super::alloc::sync::Arc;
-use super::{EquivalentError, baseline, check};
+use super::{EquivalentError, baseline, baseline_with_interrupt, check};
 use crate::SourceSubstitution;
 use crate::mutation::{Candidate, Challenge};
 use crate::test_support::write_test_executable;
 use core::error::Error;
+use core::sync::atomic::AtomicBool;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -167,6 +168,18 @@ impl Trial {
             &self.challenge,
         )
     }
+    pub(super) fn baseline_with_interrupt(
+        &self,
+        interrupted: &AtomicBool,
+    ) -> Result<(), EquivalentError> {
+        baseline_with_interrupt(
+            self.root(),
+            &self.command,
+            &self.root().join("evidence"),
+            &self.challenge,
+            interrupted,
+        )
+    }
     pub(super) fn prepare(&self) -> TestResult {
         self.reply(&[self.artifact()], 0, true)?;
         self.baseline()?;
@@ -267,4 +280,82 @@ impl Trial {
             self.root().join("evidence/M1.policy-original.json"),
         )?)?)
     }
+    pub(super) fn replace_command(&self, script: &str) -> TestResult {
+        write_test_executable(&self.command, script)?;
+        Ok(())
+    }
+}
+
+/// Environment variable passing the child Cargo PID file path to public `SIGTERM` probes.
+const CARGO_PID_ENV: &str = "RTI_EQUIV_PUBLIC_CARGO_PID_FILE";
+
+/// Spawn one ignored public-API probe in its own process group, send `SIGTERM` to that group once
+/// the fake Cargo child writes its PID file, and assert both caller and Cargo terminate promptly.
+pub(super) fn assert_public_sigterm_terminates_cargo(probe: &str) -> TestResult {
+    use core::time::Duration;
+    use rustix::io::Errno;
+    use rustix::process::{Pid, Signal, kill_process, kill_process_group, test_kill_process};
+    use std::env::current_exe;
+    use std::os::unix::process::CommandExt as _;
+    use std::process::Stdio;
+    use std::thread;
+    use std::time::Instant;
+
+    let dir = tempfile::tempdir()?;
+    let pid_file = dir.path().join("cargo.pid");
+    let mut child = Command::new(current_exe()?)
+        .process_group(0)
+        .env(CARGO_PID_ENV, &pid_file)
+        .args(["--exact", probe, "--ignored", "--test-threads=1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let wait_ready = Instant::now();
+    while !pid_file.exists() && wait_ready.elapsed() < Duration::from_secs(4) {
+        thread::sleep(Duration::from_millis(5));
+    }
+    if !pid_file.exists() {
+        let _killed = child.kill();
+        let _reaped = child.wait();
+        return Err("probe did not spawn fake Cargo before timeout".into());
+    }
+    let cargo_pid = Pid::from_raw(fs::read_to_string(&pid_file)?.trim().parse::<i32>()?)
+        .ok_or("non-positive fake Cargo PID")?;
+    let pgid = Pid::from_raw(i32::try_from(child.id())?).ok_or("non-positive probe PGID")?;
+    kill_process_group(pgid, Signal::TERM)?;
+    let _status = child.wait()?;
+    let wait_gone = Instant::now();
+    while test_kill_process(cargo_pid) != Err(Errno::SRCH)
+        && wait_gone.elapsed() < Duration::from_secs(2)
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let still_alive = test_kill_process(cargo_pid) != Err(Errno::SRCH);
+    if still_alive {
+        let _killed = kill_process(cargo_pid, Signal::KILL);
+        return Err(
+            "public equivalent API orphaned fake Cargo outside caller process group".into(),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "invoked in a subprocess by public baseline SIGTERM tests"]
+#[expect(
+    clippy::expect_used,
+    reason = "controlled subprocess probe must configure fixture and read env path"
+)]
+fn probe_public_baseline_inherits_caller_process_group() {
+    use std::env;
+
+    let pid_file = env::var(CARGO_PID_ENV).expect("cargo pid file env");
+    let trial = Trial::new().expect("trial");
+    trial
+        .replace_command(&format!(
+            "#!/bin/sh\nprintf '%s' \"$$\" > '{pid_file}.tmp' && mv '{pid_file}.tmp' '{pid_file}'\nexec sleep 30\n"
+        ))
+        .expect("replace cargo");
+    let _outcome = trial.baseline();
 }
