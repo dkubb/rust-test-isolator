@@ -1528,12 +1528,16 @@ impl Owner {
     }
 
     /// Include the production owner and its independent test scopes in the run report.
-    fn describe(&self) -> Value {
-        json!({
-            "function":self.function.identity, "name":self.function.name,
-            "file":self.function.file, "package":self.target.package, "target":self.target.name,
-            "unit_prefixes":self.function.suites.unit_prefixes(),"property_prefixes":self.function.suites.property_prefixes()
-        })
+    fn describe(&self) -> ScopeEntry {
+        ScopeEntry {
+            file: self.function.file.clone(),
+            function: self.function.identity.clone(),
+            name: self.function.name.clone(),
+            package: self.target.package.clone(),
+            property_prefixes: self.function.suites.property_prefixes(),
+            target: self.target.name.clone(),
+            unit_prefixes: self.function.suites.unit_prefixes(),
+        }
     }
 }
 
@@ -1726,7 +1730,7 @@ fn include_policy(
                 } else {
                     external_test_targets(project, &owner.target.package)?
                 };
-                let description = owner.describe();
+                let description = serde_json::to_value(owner.describe())?;
                 let functions = scope.as_array_mut().ok_or(DriverError::InvalidScope)?;
                 if !functions.contains(&description) {
                     functions.push(description);
