@@ -2185,11 +2185,35 @@ fn describe_skipped_file(skipped: &SkippedFile) -> Value {
     json!({"path": skipped.path, "reason": skipped.reason.as_str()})
 }
 
-/// Execute baseline and scoped challenges, leaving recovery and terminal publication to the caller.
+/// Record the `scope_selected` event payload in the run journal.
 #[expect(
     clippy::indexing_slicing,
+    reason = "populate named keys on the journal payload created in this function"
+)]
+fn record_selected_scope(
+    journal: &Journal,
+    report: &Value,
+    declarations: &[QualifiedDeclaration],
+    nominal: Option<&str>,
+) -> Result<(), DriverError> {
+    let mut selected_scope = json!({"functions": report["scope"], "declarations": declarations});
+    if let Some(skipped) = report.get("skipped") {
+        selected_scope["skipped"] = skipped.clone();
+    }
+    if let Some(explicit) = report.get("scope_request") {
+        selected_scope["request"] = explicit.clone();
+    }
+    if let Some(description) = nominal {
+        selected_scope["nominal_check"] = json!(description);
+    }
+    journal.record("scope_selected", None, &selected_scope)?;
+    Ok(())
+}
+
+/// Execute baseline and scoped challenges, leaving recovery and terminal publication to the caller.
+#[expect(
     clippy::pattern_type_mismatch,
-    reason = "access named keys on a report object created by this run and borrow request selectors"
+    reason = "borrow request selectors cleanly without ref patterns"
 )]
 #[expect(
     clippy::too_many_arguments,
@@ -2224,23 +2248,15 @@ fn assess(
         ),
     };
     report["scope"] = json!(scope.owners.iter().map(Owner::describe).collect::<Vec<_>>());
-    let mut selected_scope = json!({"functions":report["scope"],"declarations":scope.declarations});
     if !scope.skipped.is_empty() {
         let skipped_rows: Vec<_> = scope.skipped.iter().map(describe_skipped_file).collect();
         report["skipped"] = json!(skipped_rows);
-        selected_scope["skipped"] = report["skipped"].clone();
-    }
-    if let Some(explicit) = report.get("scope_request") {
-        selected_scope["request"] = explicit.clone();
     }
     let nominal = parent
         .map(|prior| nominal_check(checkout, prior, &scope.declarations, journal, project))
         .transpose()?
         .flatten();
-    if let Some(description) = nominal.as_deref() {
-        selected_scope["nominal_check"] = json!(description);
-    }
-    journal.record("scope_selected", None, &selected_scope)?;
+    record_selected_scope(journal, report, &scope.declarations, nominal.as_deref())?;
     if !scope.declarations.is_empty() {
         let mut checks = (tools.foundation)(checkout, project)?;
         if checks.is_empty() {
