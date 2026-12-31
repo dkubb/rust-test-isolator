@@ -68,17 +68,28 @@ struct BatchReader {
 impl BatchReader {
     /// Start a single `git cat-file --batch` process for this repository.
     fn spawn(root: &Path) -> Result<Self, CheckoutError> {
-        let mut child = git(root)
+        let child = git(root)
             .args(["cat-file", "--batch"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
-        let stdin = child.stdin.take().ok_or(CheckoutError::BatchStdinMissing)?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or(CheckoutError::BatchStdoutMissing)?;
+        Self::from_child(child)
+    }
+
+    /// Take the stdio pipes of a spawned `git cat-file --batch` child, killing and reaping it if a pipe is missing.
+    fn from_child(mut child: Child) -> Result<Self, CheckoutError> {
+        let Some(stdin) = child.stdin.take() else {
+            let _killed = child.kill();
+            let _reaped = child.wait();
+            return Err(CheckoutError::BatchStdinMissing);
+        };
+        let Some(stdout) = child.stdout.take() else {
+            drop(stdin);
+            let _killed = child.kill();
+            let _reaped = child.wait();
+            return Err(CheckoutError::BatchStdoutMissing);
+        };
         Ok(Self {
             child,
             stdin: Some(stdin),
@@ -1601,10 +1612,46 @@ mod tests {
                 clippy::expect_used,
                 reason = "git fixture setup, BatchReader spawn, and pid check must succeed"
             )]
-            use super::super::super::{BatchReader, capture};
+            use super::super::super::{BatchReader, CheckoutError, capture};
             use crate::checkout::test_support::Fixture;
             use rustix::io::Errno;
             use rustix::process::{Pid, test_kill_process};
+            use std::process::{Command, Stdio};
+
+            #[test]
+            fn kills_and_reaps_child_when_stdin_or_stdout_pipe_is_missing() {
+                let missing_stdin = Command::new("/bin/sleep")
+                    .arg("30")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("spawn sleep without stdin pipe");
+                let missing_stdin_pid =
+                    Pid::from_raw(i32::try_from(missing_stdin.id()).expect("pid fits i32"))
+                        .expect("non-zero pid");
+                assert!(matches!(
+                    BatchReader::from_child(missing_stdin),
+                    Err(CheckoutError::BatchStdinMissing)
+                ));
+                assert_eq!(test_kill_process(missing_stdin_pid), Err(Errno::SRCH));
+
+                let missing_stdout = Command::new("/bin/sleep")
+                    .arg("30")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("spawn sleep without stdout pipe");
+                let missing_stdout_pid =
+                    Pid::from_raw(i32::try_from(missing_stdout.id()).expect("pid fits i32"))
+                        .expect("non-zero pid");
+                assert!(matches!(
+                    BatchReader::from_child(missing_stdout),
+                    Err(CheckoutError::BatchStdoutMissing)
+                ));
+                assert_eq!(test_kill_process(missing_stdout_pid), Err(Errno::SRCH));
+            }
 
             #[test]
             fn reaps_git_cat_file_child_process_on_drop() {
@@ -2732,14 +2779,43 @@ mod proptests {
                 clippy::expect_used,
                 reason = "git fixture setup, BatchReader lifecycle, and pid check must succeed"
             )]
-            use super::super::super::{BatchReader, capture};
+            use super::super::super::{BatchReader, CheckoutError, capture};
             use crate::checkout::test_support::{Fixture, cases};
             use proptest::prelude::*;
             use rustix::io::Errno;
             use rustix::process::{Pid, test_kill_process};
+            use std::process::{Command, Stdio};
+
+            const MIN_SLEEP_SECS: u8 = 20;
+            const MAX_SLEEP_SECS: u8 = 40;
 
             proptest! {
                 #![proptest_config(cases(2))]
+                #[test]
+                fn kills_and_reaps_child_across_missing_pipe_variants(
+                    sleep_secs in MIN_SLEEP_SECS..=MAX_SLEEP_SECS,
+                ) {
+                    let arg = sleep_secs.to_string();
+                    for drop_stdin in [true, false] {
+                        let child = Command::new("/bin/sleep")
+                            .arg(&arg)
+                            .stdin(if drop_stdin { Stdio::null() } else { Stdio::piped() })
+                            .stdout(if drop_stdin { Stdio::piped() } else { Stdio::null() })
+                            .stderr(Stdio::null())
+                            .spawn()
+                            .expect("spawn sleep with missing pipe");
+                        let pid = Pid::from_raw(i32::try_from(child.id()).expect("pid fits i32"))
+                            .expect("non-zero pid");
+                        let result = BatchReader::from_child(child);
+                        if drop_stdin {
+                            prop_assert!(matches!(result, Err(CheckoutError::BatchStdinMissing)));
+                        } else {
+                            prop_assert!(matches!(result, Err(CheckoutError::BatchStdoutMissing)));
+                        }
+                        prop_assert_eq!(test_kill_process(pid), Err(Errno::SRCH));
+                    }
+                }
+
                 #[test]
                 fn reaps_child_process_after_drop_in_fresh_checkout(stem in "[a-z]{2,8}") {
                     let fixture = Fixture::create();
