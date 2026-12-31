@@ -3408,7 +3408,8 @@ mod tests {
             const EXPECTED_CODE: i32 = 7;
 
             let mut fast = Command::new("/bin/sh");
-            fast.args(["-c", "printf bounded-ok"]);
+            fast.env("RTI_PARENT_EVIDENCE", "should-be-stripped")
+                .args(["-c", "printf 'bounded-ok:%s' \"$RTI_PARENT_EVIDENCE\""]);
             let exited = run_bounded(
                 &mut fast,
                 TimeoutBudget::try_new(5_000, 5_000).expect("valid budget"),
@@ -3417,7 +3418,7 @@ mod tests {
             assert!(matches!(
                 exited,
                 TimedOutput::Exited(output)
-                    if output.status.success() && output.stdout == b"bounded-ok"
+                    if output.status.success() && output.stdout == b"bounded-ok:"
             ));
 
             let mut failing = Command::new("/bin/sh");
@@ -4945,16 +4946,22 @@ mod proptests {
                 token in "[a-z0-9]{1,12}",
             ) {
                 let mut cmd = Command::new("/bin/sh");
-                cmd.args(["-c", "printf '%s' \"$1\"", "_", &token]);
+                cmd.env("RTI_PARENT_EVIDENCE", "should-be-stripped").args([
+                    "-c",
+                    "printf '%s:%s' \"$1\" \"$RTI_PARENT_EVIDENCE\"",
+                    "_",
+                    &token,
+                ]);
                 let outcome = run_bounded(
                     &mut cmd,
                     TimeoutBudget::try_new(5_000, 5_000).expect("valid budget"),
                 )
                 .expect("bounded run");
+                let expected = format!("{token}:");
                 let matched = matches!(
                     outcome,
                     TimedOutput::Exited(output)
-                        if output.status.success() && output.stdout == token.as_bytes()
+                        if output.status.success() && output.stdout == expected.as_bytes()
                 );
                 prop_assert!(matched);
 
