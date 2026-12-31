@@ -51,7 +51,7 @@ use crate::workspace::{
         normalize_relative, testable_target_sources, workspace_member_packages, workspace_relative,
     },
 };
-use crate::{EditSpan, Journal, SuiteClass, contains_edit, format_error_chain};
+use crate::{EditSpan, Journal, Status, SuiteClass, contains_edit, format_error_chain};
 use alloc::collections::BTreeSet;
 use alloc::collections::{BTreeMap, btree_map::Entry};
 use alloc::string::FromUtf8Error;
@@ -222,12 +222,6 @@ enum DriverError {
         /// Qualified function identity.
         identity: String,
     },
-    /// Internal report JSON `mutants` field was not an array.
-    #[error("invalid report mutant list")]
-    InvalidReportMutantList,
-    /// Internal report JSON `scope` field was not an array.
-    #[error("invalid scope")]
-    InvalidScope,
     /// Changed file bytes were not valid UTF-8.
     #[error("{} contains invalid UTF-8", path.display())]
     InvalidUtf8 {
@@ -589,9 +583,10 @@ impl Default for ExecutionMode {
 
 /// Check selected changes against the captured working tree using mutation-only compatibility options.
 ///
-/// A complete run reports `passed` or `survived`. An `incomplete` run can retain
-/// confirmed evidence. A `superseded` run discards evidence invalidated by a source edit.
-/// Call [`verify_with_options`] with [`ExecutionMode::default()`] to run both coverage and mutation.
+/// A complete run reports [`Status::Passed`] or [`Status::Survived`]. An [`Status::Incomplete`] run
+/// can retain confirmed evidence. A [`Status::Superseded`] run discards evidence invalidated by a
+/// source edit. Call [`verify_with_options`] with [`ExecutionMode::default()`] to run both coverage
+/// and mutation.
 #[inline]
 #[must_use]
 pub fn run(reference: Option<&str>, root: Result<PathBuf, String>, tools: &Verification) -> Value {
@@ -616,63 +611,19 @@ pub fn verify(request: &Request<'_>, root: Result<PathBuf, String>, tools: &Veri
 /// Verify a requested scope with explicit execution phase selection.
 #[inline]
 #[must_use]
-#[expect(
-    clippy::indexing_slicing,
-    clippy::pattern_type_mismatch,
-    reason = "access named keys on a report object created by this run and borrow request selectors"
-)]
 pub fn verify_with_options(
     request: &Request<'_>,
     mode: ExecutionMode,
     root: Result<PathBuf, String>,
     tools: &Verification,
 ) -> Value {
-    let mut report = json!({
-        "status":"incomplete", "working_tree":null, "scope":[], "mutants":[], "foundation_checks":[]
-    });
-    match request {
-        Request::AllFunctions => {
-            report["selection"] = json!("all public functions");
-            report["scope_request"] = json!({"kind":"all-functions"});
-        }
-        Request::Diff(reference) => {
-            report["selection"] = json!(reference.unwrap_or("HEAD versus working source"));
-        }
-        Request::Functions(selectors) => {
-            if let Some(only) = selectors.as_single() {
-                report["selection"] = json!(format!("{} in {}", only.identity(), only.file()));
-                report["scope_request"] = json!({
-                    "kind": "function",
-                    "file": only.file(),
-                    "function": only.identity(),
-                });
-            } else {
-                let selection = selectors
-                    .iter()
-                    .map(|selector| format!("{} in {}", selector.identity(), selector.file()))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let entries: Vec<_> = selectors
-                    .iter()
-                    .map(|selector| {
-                        json!({"file": selector.file(), "function": selector.identity()})
-                    })
-                    .collect();
-                report["selection"] = json!(selection);
-                report["scope_request"] = json!({"kind": "functions", "functions": entries});
-            }
-        }
-    }
+    let mut report = RunReport::for_request(request);
     if let Err(error) = root
         .map_err(DriverError::CheckoutRoot)
         .and_then(|path| foreground(&path.canonicalize()?, request, mode, tools, &mut report))
     {
-        report["mutants"] = json!([]);
-        report["foundation_checks"] = json!([]);
-        if let Some(fields) = report.as_object_mut() {
-            let _removed_tests = fields.remove("tests");
-        }
-        let diagnostic = if let Some(cause) = report["error"].as_str() {
+        report.withdraw_unattested();
+        let diagnostic = if let Some(cause) = report.error.as_deref() {
             DriverError::WithContext {
                 context: cause.to_owned(),
                 source: Box::new(error),
@@ -680,30 +631,15 @@ pub fn verify_with_options(
         } else {
             error
         };
-        let superseded = report["status"] == "superseded";
-        record_error(&mut report, &diagnostic, superseded);
-    }
-    report
-}
-
-/// Keep a changed checkout distinguishable from an uncompleted tool invocation.
-fn record_error(report: &mut Value, error: &DriverError, superseded: bool) {
-    if superseded {
-        report["mutants"] = json!([]);
-        report["foundation_checks"] = json!([]);
-        if let Some(fields) = report.as_object_mut() {
-            let _removed_coverage = fields.remove("coverage");
-            let _removed_tests = fields.remove("tests");
-            let _removed_skipped = fields.remove("skipped");
-            let _removed_zero_mutants = fields.remove("zero_mutant_functions");
+        let message = format_error_chain(&diagnostic);
+        if report.status == Status::Superseded {
+            report.record_superseded(message);
+        } else {
+            report.record_incomplete(message);
         }
     }
-    report["status"] = json!(if superseded {
-        "superseded"
-    } else {
-        "incomplete"
-    });
-    report["error"] = json!(format_error_chain(error));
+    serde_json::to_value(report)
+        .unwrap_or_else(|err| json!({"status": "incomplete", "error": err.to_string()}))
 }
 
 /// Read Cargo's configured targets before admitting a run.
@@ -842,18 +778,18 @@ fn foreground(
     request: &Request<'_>,
     mode: ExecutionMode,
     tools: &Verification,
-    report: &mut Value,
+    report: &mut RunReport,
 ) -> Result<(), DriverError> {
     let project = metadata(root, |command| Ok(command.output()?))?;
     let target = cargo_target(&project)?;
     let seeds = regression_paths(root, &project)?;
     let checkout = Checkout::capture_attested(root, target, &seeds).map_err(|failure| {
         if matches!(failure, CheckoutFailure::Superseded(_)) {
-            report["status"] = json!("superseded");
+            report.status = Status::Superseded;
         }
         DriverError::from(failure)
     })?;
-    report["working_tree"] = json!(checkout.tree());
+    report.working_tree = Some(checkout.tree().clone());
     let runs = root.join("target/rti");
     fs::create_dir_all(&runs)?;
     let dir = tempfile::Builder::new()
@@ -861,7 +797,7 @@ fn foreground(
         .tempdir_in(&runs)?
         .keep();
     let journal = Journal::create(&dir, checkout.tree())?;
-    report["events"] = json!(dir.join("events.jsonl"));
+    report.events = Some(dir.join("events.jsonl"));
     // A final source check is required even on tool failure. A superseding edit
     // invalidates observations collected earlier in the same invocation.
     // Compare the first Cargo metadata with the result observed under checkout supervision.
@@ -880,11 +816,7 @@ fn foreground(
     let superseded = targets_changed || matches!(attested, Err(CheckoutFailure::Superseded(_)));
     let completed = attested.map_err(DriverError::from);
     if completed.is_err() {
-        report["mutants"] = json!([]);
-        report["foundation_checks"] = json!([]);
-        if let Some(object) = report.as_object_mut() {
-            drop(object.remove("tests"));
-        }
+        report.withdraw_unattested();
     }
     let outcome = match (result, completed) {
         (Err(work), Err(finish)) => Err(DriverError::WithContext {
@@ -894,12 +826,15 @@ fn foreground(
         (work, finish) => finish.and(work),
     };
     if let Err(error) = outcome {
-        record_error(report, &error, superseded);
-        if report["status"] == "superseded" {
-            journal.record("source_superseded", None, &report["error"])?;
+        let message = format_error_chain(&error);
+        if superseded {
+            report.record_superseded(message.clone());
+            journal.record("source_superseded", None, &Value::String(message))?;
+        } else {
+            report.record_incomplete(message);
         }
     }
-    journal.finish(report)?;
+    journal.finish(&serde_json::to_value(&*report)?)?;
     Ok(())
 }
 
@@ -1700,7 +1635,7 @@ fn include_policy(
     inventory: &[Candidate],
     shorthand_table: &mut selection::ExternalShorthandTable,
     plan: &mut BTreeMap<MutantId, Planned>,
-    scope: &mut Value,
+    scope: &mut Vec<ScopeEntry>,
     journal: &Journal,
 ) -> Result<(), DriverError> {
     use crate::equivalent;
@@ -1732,10 +1667,9 @@ fn include_policy(
                 } else {
                     external_test_targets(project, &owner.target.package)?
                 };
-                let description = serde_json::to_value(owner.describe())?;
-                let functions = scope.as_array_mut().ok_or(DriverError::InvalidScope)?;
-                if !functions.contains(&description) {
-                    functions.push(description);
+                let description = owner.describe();
+                if !scope.contains(&description) {
+                    scope.push(description);
                 }
                 let target_key = owner.target.key();
                 if !shorthand_table.contains_key(&target_key) {
@@ -1821,7 +1755,7 @@ fn byte_offset_location(source: &str, offset: usize) -> Option<SourceLocation> {
 /// Build the typed report row for one corroborated mutant observation.
 fn format_mutant_row(
     item: &Planned,
-    observation: &Observation,
+    observation: Observation,
     sources: &BTreeMap<SourcePath, String>,
 ) -> MutantReport {
     let candidate = &item.challenge.candidate;
@@ -1829,14 +1763,14 @@ fn format_mutant_row(
         .get(&candidate.file)
         .and_then(|text| byte_offset_location(text, *candidate.substitution.span().start()));
     MutantReport {
-        detail: observation.detail.clone(),
+        detail: observation.detail,
         evidence: observation.evidence,
         file: candidate.file.clone(),
         function: item.function.clone(),
-        id: observation.id.clone(),
+        id: observation.id,
         location,
-        original: candidate.substitution.original().to_owned(),
-        replacement: candidate.substitution.replacement().to_owned(),
+        original: candidate.substitution.original().clone(),
+        replacement: candidate.substitution.replacement().clone(),
     }
 }
 
@@ -1846,7 +1780,7 @@ fn results(
     observations: Vec<Observation>,
     sources: &BTreeMap<SourcePath, String>,
     completion: Result<(), ExecutionError>,
-    report: &mut Value,
+    report: &mut RunReport,
 ) -> Result<(), DriverError> {
     use crate::CheckEvidence;
 
@@ -1877,9 +1811,6 @@ fn results(
     }
     let mut closed = true;
     let mut unconfirmed_claims = Vec::new();
-    let rows = report["mutants"]
-        .as_array_mut()
-        .ok_or(DriverError::InvalidReportMutantList)?;
     for observation in observations {
         let id = &observation.id;
         let Some((item, _)) = attribution.remove(id) else {
@@ -1902,11 +1833,9 @@ fn results(
             }
         }
         closed &= observation.evidence.closed();
-        rows.push(serde_json::to_value(format_mutant_row(
-            &item,
-            &observation,
-            sources,
-        ))?);
+        report
+            .mutants
+            .push(format_mutant_row(&item, observation, sources));
     }
     if !unconfirmed_claims.is_empty() {
         failures.push(AttributionFailure::PolicyLintMissing(unconfirmed_claims));
@@ -1918,7 +1847,11 @@ fn results(
         });
     }
     completion?;
-    report["status"] = json!(if closed { "passed" } else { "survived" });
+    report.status = if closed {
+        Status::Passed
+    } else {
+        Status::Survived
+    };
     Ok(())
 }
 
@@ -2128,7 +2061,7 @@ fn run_mutations(
     dir: &Path,
     journal: &Journal,
     tools: &Verification,
-    report: &mut Value,
+    report: &mut RunReport,
 ) -> Result<(), DriverError> {
     let inventory = (tools.inventory)(checkout)?;
     let mut shorthand_table = external_shorthand_collisions(checkout, project, scope)?;
@@ -2137,11 +2070,11 @@ fn run_mutations(
         zero_mutants,
     } = challenges(scope, project, &inventory, changes, &shorthand_table)?;
     if !zero_mutants.is_empty() {
-        report["zero_mutant_functions"] = json!(zero_mutants);
+        report.zero_mutant_functions = zero_mutants;
         journal.record(
             "zero_mutant_functions",
             None,
-            &report["zero_mutant_functions"],
+            &serde_json::to_value(&report.zero_mutant_functions)?,
         )?;
     }
     if let Some(change) = policy_change {
@@ -2152,12 +2085,12 @@ fn run_mutations(
             &inventory,
             &mut shorthand_table,
             &mut plan,
-            &mut report["scope"],
+            &mut report.scope,
             journal,
         )?;
     }
     if plan.is_empty() {
-        report["status"] = json!("passed");
+        report.status = Status::Passed;
         return Ok(());
     }
     let selected: Vec<_> = plan.values().map(|item| item.challenge.clone()).collect();
@@ -2183,11 +2116,6 @@ fn run_mutations(
     results(plan, observations, &sources, completion, report)
 }
 
-/// Render a skipped file entry for the run report and event journal.
-fn describe_skipped_file(skipped: &SkippedFile) -> Value {
-    json!({"path": skipped.path, "reason": skipped.reason.as_str()})
-}
-
 /// Record the `scope_selected` event payload in the run journal.
 #[expect(
     clippy::indexing_slicing,
@@ -2195,16 +2123,16 @@ fn describe_skipped_file(skipped: &SkippedFile) -> Value {
 )]
 fn record_selected_scope(
     journal: &Journal,
-    report: &Value,
+    report: &RunReport,
     declarations: &[QualifiedDeclaration],
     nominal: Option<&str>,
 ) -> Result<(), DriverError> {
-    let mut selected_scope = json!({"functions": report["scope"], "declarations": declarations});
-    if let Some(skipped) = report.get("skipped") {
-        selected_scope["skipped"] = skipped.clone();
+    let mut selected_scope = json!({"functions": &report.scope, "declarations": declarations});
+    if !report.skipped.is_empty() {
+        selected_scope["skipped"] = serde_json::to_value(&report.skipped)?;
     }
-    if let Some(explicit) = report.get("scope_request") {
-        selected_scope["request"] = explicit.clone();
+    if let Some(explicit) = report.scope_request.as_ref() {
+        selected_scope["request"] = serde_json::to_value(explicit)?;
     }
     if let Some(description) = nominal {
         selected_scope["nominal_check"] = json!(description);
@@ -2230,11 +2158,11 @@ fn assess(
     dir: &Path,
     journal: &Journal,
     tools: &Verification,
-    report: &mut Value,
+    report: &mut RunReport,
 ) -> Result<(), DriverError> {
     let root = checkout.root();
     let comparison;
-    let (scope, changes, parent) = match request {
+    let (mut scope, changes, parent) = match request {
         Request::AllFunctions => (all_functions_scope(checkout, project)?, [].as_slice(), None),
         Request::Diff(reference) => {
             comparison = checkout.comparison(*reference)?;
@@ -2250,11 +2178,8 @@ fn assess(
             None,
         ),
     };
-    report["scope"] = json!(scope.owners.iter().map(Owner::describe).collect::<Vec<_>>());
-    if !scope.skipped.is_empty() {
-        let skipped_rows: Vec<_> = scope.skipped.iter().map(describe_skipped_file).collect();
-        report["skipped"] = json!(skipped_rows);
-    }
+    report.scope = scope.owners.iter().map(Owner::describe).collect();
+    report.skipped = mem::take(&mut scope.skipped);
     let nominal = parent
         .map(|prior| nominal_check(checkout, prior, &scope.declarations, journal, project))
         .transpose()?
@@ -2266,8 +2191,12 @@ fn assess(
             return Err(DriverError::EmptyFoundationReceipt);
         }
         checks.extend(nominal);
-        report["foundation_checks"] = json!(checks);
-        journal.record("foundation_passed", None, &report["foundation_checks"])?;
+        report.foundation_checks = checks;
+        journal.record(
+            "foundation_passed",
+            None,
+            &serde_json::to_value(&report.foundation_checks)?,
+        )?;
         checkout.check()?;
     }
     let policy_change = changes
@@ -2277,18 +2206,21 @@ fn assess(
         return Err(DriverError::PolicyChangedWithoutMutate);
     }
     if scope.owners.is_empty() && policy_change.is_none() {
-        if scope.declarations.is_empty() && scope.skipped.is_empty() {
+        if scope.declarations.is_empty() && report.skipped.is_empty() {
             return Err(DriverError::NoSelectedWork);
         }
-        report["status"] = json!("passed");
+        report.status = Status::Passed;
         return Ok(());
     }
     let mutation_jobs = match mode {
         ExecutionMode::FastTests { fail_fast, jobs } => {
             let summary = run_tests_only(checkout, project, &scope, jobs, fail_fast, journal)?;
-            let passed = summary.passed();
-            report["tests"] = serde_json::to_value(summary)?;
-            report["status"] = json!(if passed { "passed" } else { "failed" });
+            report.status = if summary.passed() {
+                Status::Passed
+            } else {
+                Status::Failed
+            };
+            report.tests = Some(summary);
             return Ok(());
         }
         ExecutionMode::Coverage {
@@ -2297,13 +2229,13 @@ fn assess(
             then_mutate,
         } => {
             let summary = run_coverage(checkout, project, &scope, jobs, fail_fast, journal)?;
-            report["coverage"] = json!(summary.rows);
+            report.coverage = Some(summary.rows);
             if !then_mutate || !summary.all_passed {
-                report["status"] = json!(if summary.all_passed {
-                    "passed"
+                report.status = if summary.all_passed {
+                    Status::Passed
                 } else {
-                    "survived"
-                });
+                    Status::Survived
+                };
                 return Ok(());
             }
             jobs
