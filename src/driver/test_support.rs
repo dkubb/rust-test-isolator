@@ -1934,7 +1934,7 @@ pub(super) fn zero_mutant_function() -> TestResult {
     Ok(())
 }
 
-/// Withdraw foundation claims and refuse journal publication when the journal rejects a blank check name.
+/// Reject blank foundation check names before storing claims and withdraw valid claims when journal recording fails.
 pub(super) fn foundation_journal_rejection() -> TestResult {
     let tools = Verification {
         inventory: unexpected_discovery,
@@ -1959,20 +1959,47 @@ pub(super) fn foundation_journal_rejection() -> TestResult {
         "pub struct Initial;\npub struct Added;\n",
     )?;
 
-    let report = run(None, Ok(root), &tools);
+    let report = run(None, Ok(root.clone()), &tools);
     ensure!(
         report.status == Status::Incomplete
             && report.error.is_some()
             && report.foundation_checks.is_empty(),
         "{report:?}"
     );
-    let journal = report
+    assert_replayed_report(&report)?;
+
+    fs::remove_dir_all(root.join("target/rti"))?;
+    let failing_journal = Verification {
+        foundation: |checkout, _| {
+            let rti_dir = checkout.root().join("target/rti");
+            for entry in fs::read_dir(&rti_dir).map_err(FoundationError::runner)? {
+                let events_path = entry
+                    .map_err(FoundationError::runner)?
+                    .path()
+                    .join("events.jsonl");
+                if events_path.exists() {
+                    fs::write(&events_path, "invalid journal\n")
+                        .map_err(FoundationError::runner)?;
+                }
+            }
+            Ok(vec!["cargo check".to_owned()])
+        },
+        ..tools
+    };
+    let withdrawn = run(None, Ok(root), &failing_journal);
+    ensure!(
+        withdrawn.status == Status::Incomplete
+            && withdrawn.error.is_some()
+            && withdrawn.foundation_checks.is_empty(),
+        "{withdrawn:?}"
+    );
+    let journal = withdrawn
         .events
         .as_deref()
         .context("missing event path")?
         .parent()
         .context("missing journal root")?;
-    ensure!(Journal::replay(journal)?.is_none());
+    ensure!(Journal::replay(journal).is_err());
     Ok(())
 }
 

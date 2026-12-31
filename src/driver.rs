@@ -2198,12 +2198,8 @@ fn assess(
             return Err(DriverError::EmptyFoundationReceipt);
         }
         checks.extend(nominal);
+        journal.record("foundation_passed", None, &serde_json::to_value(&checks)?)?;
         report.foundation_checks = checks;
-        journal.record(
-            "foundation_passed",
-            None,
-            &serde_json::to_value(&report.foundation_checks)?,
-        )?;
         checkout.check()?;
     }
     let policy_change = changes
@@ -3133,6 +3129,104 @@ mod tests {
         #[test]
         fn withdraws_foundation_claims_when_journal_rejects_blank_receipt() -> TestResult {
             test_support::foundation_journal_rejection()
+        }
+
+        /// Verify `assess` leaves `foundation_checks` empty when `journal.record` fails.
+        pub(in crate::driver) fn check_foundation_record_order(added_type: &str) -> TestResult {
+            use super::super::{
+                Checkout, DriverError, ExecutionMode, FoundationError, Journal, Request, RunReport,
+                Verification, assess, metadata,
+            };
+            use crate::execution::ExecutionError;
+            use std::process::Command;
+            use std::{fs, io};
+
+            let temp = tempfile::tempdir()?;
+            let root = temp.path().canonicalize()?;
+            fs::create_dir_all(root.join("src"))?;
+            fs::write(
+                root.join("Cargo.toml"),
+                "[package]\nname = \"decl_order\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            )?;
+            fs::write(root.join(".gitignore"), "/target/\n")?;
+            fs::write(root.join("src/lib.rs"), "pub struct Initial;\n")?;
+            let lockfile = Command::new("cargo")
+                .args(["generate-lockfile", "--offline"])
+                .current_dir(&root)
+                .status()?;
+            ensure_ok(lockfile.success(), "cargo generate-lockfile failed")?;
+            for args in [
+                &["init", "-q"][..],
+                &["add", "."][..],
+                &[
+                    "-c",
+                    "user.name=RTI",
+                    "-c",
+                    "user.email=rti@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "initial",
+                ][..],
+            ] {
+                let status = git_command(&root).args(args).status()?;
+                ensure_ok(status.success(), format!("git {args:?} failed"))?;
+            }
+            fs::write(
+                root.join("src/lib.rs"),
+                format!("pub struct Initial;\npub struct {added_type};\n"),
+            )?;
+            let checkout = Checkout::capture(&root, &root.join("target"), &[])?;
+            let project = metadata(&root, |cmd| Ok(cmd.output()?))?;
+            let run_dir = root.join("target/rti/run-foundation-order");
+            fs::create_dir_all(&run_dir)?;
+            let journal = Journal::create(&run_dir, checkout.tree())?;
+            let mut report = RunReport::for_request(&Request::Diff(None));
+            let tools = Verification {
+                inventory: |_| Ok(Vec::new()),
+                foundation: |co, _| {
+                    let dir = co.root().join("target/rti/run-foundation-order");
+                    fs::write(dir.join("foundation-called"), b"1")
+                        .map_err(FoundationError::runner)?;
+                    fs::write(dir.join("events.jsonl"), "corrupted\n")
+                        .map_err(FoundationError::runner)?;
+                    Ok(vec!["cargo check".to_owned()])
+                },
+                evaluate: |_, _, _, _, _, _| Err(ExecutionError::Io(io::Error::other("unused"))),
+            };
+
+            let result = assess(
+                &checkout,
+                &project,
+                &Request::Diff(None),
+                ExecutionMode::MutationOnly { jobs: None },
+                &run_dir,
+                &journal,
+                &tools,
+                &mut report,
+            );
+            ensure_ok(
+                run_dir.join("foundation-called").exists(),
+                "expected foundation callback to execute",
+            )?;
+            ensure_ok(
+                matches!(&result, Err(DriverError::Io(err)) if err.kind() == io::ErrorKind::InvalidData),
+                format!("expected InvalidData journal error from assess, got {result:?}"),
+            )?;
+            ensure_ok(
+                report.foundation_checks.is_empty(),
+                format!(
+                    "expected empty foundation_checks after failed journal.record, got {:?}",
+                    report.foundation_checks
+                ),
+            )
+        }
+
+        #[test]
+        fn leaves_foundation_checks_empty_when_journal_record_fails() -> TestResult {
+            check_foundation_record_order("Added")
         }
 
         #[test]
@@ -5542,6 +5636,16 @@ mod proptests {
 
                 prop_assert!(scoped.owners.is_empty());
                 prop_assert!(scoped.skipped.iter().any(|row| row.path.as_os_str() == rel.as_str()));
+            }
+
+            #[test]
+            fn leaves_foundation_checks_empty_when_journal_record_fails_for_generated_struct(
+                suffix in "[A-Z][a-z]{1,6}",
+            ) {
+                let checked = super::super::tests::run::check_foundation_record_order(&format!(
+                    "Added{suffix}"
+                ));
+                prop_assert!(checked.is_ok(), "{checked:#?}");
             }
 
             #[test]
