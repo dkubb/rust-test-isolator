@@ -1,7 +1,7 @@
 //! Decision rules for Rust Test Isolator.
 #![expect(
     clippy::pub_use,
-    reason = "re-export ParseError so public module error enums can expose it as a typed source"
+    reason = "re-export ParseError and Status at the crate root for public modules and the CLI"
 )]
 
 pub mod artifacts;
@@ -28,6 +28,7 @@ pub mod selection;
 pub mod workspace;
 
 use core::{error::Error, ops::Range};
+pub use events::Status;
 pub use parser::ParseError;
 use verin::Predicate;
 

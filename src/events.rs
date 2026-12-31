@@ -81,7 +81,7 @@ struct Entry {
 /// Public run status accepted at the journal boundary.
 #[verin::closed_set]
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-enum Status {
+pub enum Status {
     /// Every obligation closed.
     #[verin(wire = "passed")]
     Passed,
