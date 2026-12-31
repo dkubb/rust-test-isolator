@@ -129,10 +129,12 @@ tasks:
 - id: FIX-RUN-BOUNDED-CHILD-LEAK
   title: Fix child cleanup leak on supervision errors in campaign::run_bounded
   description: 'Fix the pre-existing sibling child-process cleanup leak in campaign::run_bounded (src/checkout/campaign.rs) surfaced during PR #91 review: handle exited(&child) errors inside the supervision loop instead of returning early via ? before stop(&child) and reap(&mut child), combine supervision and reap errors via ProcessCleanupFailed (sharing a pure error-combining helper across campaign::run, campaign::run_with_timeout, and campaign::run_bounded), and run an independent sibling sweep across src/ for any remaining Command/Child supervision loops that can skip stop/reap on error. Acceptance: zero ? leaks bypassing stop/reap in run_bounded, direct unit and property tests covering supervision+reap error combination and child teardown, backtested sibling sweep evidence, atomic commits, and all repo verification gates pass.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - FIX-WATCHER-EXIT-RACE
+  git_branch: dkubb/fix/run-bounded-child-leak
+  evidence: 'Rebased and merged PR #93 (f5295677..fcc3cee1, 17 canonical atomic commits) onto main after Round 6 convergence (Opus LGTM with 0 P0/0 P1/0 P2 and 16/16 scratch-breakage mutation probes failing as required, Fresh Neon LGTM with 0 P0/0 P1, Sol 0 P0 with zero production bugs); hosted CI run 52920621407 passed 4/4 (490 Verus verified + live_verus_soundness, 1340 lib + 22 bin tests, exact HEAD-tree native RTI run-oQgThr fast pass and run-CIZ28e 4-owner 100% 4-axis coverage & 5/5 mutants closed, 0 missed mutants across all changed surfaces).'
 - id: OPS-DAG-CHART
   title: Integrate dag-chart task DAG and AGENTS.md workflow rules
   description: 'Seed canonical plan.yaml at repository root with completed roadmap milestones and active/pending follow-up tasks, ignore *.yaml.lock in .gitignore, and add AGENTS.md documenting dag-chart workflow, atomic-changes commit rules, tiered verification commands, and repository invariants. Acceptance: revision-verified dag-chart validate, show, overview, list, and render (HTML and SVG) succeed with zero errors; rumdl check AGENTS.md, ast-grep scan src, ast-grep test --skip-snapshot-tests, and cargo fmt --all --check pass; atomic commits follow the closed 9-verb set and pass dag-chart git check-dates.'
