@@ -1812,41 +1812,26 @@ fn byte_offset_location(source: &str, offset: usize) -> Option<SourceLocation> {
     Some(SourceLocation { column, line })
 }
 
-/// Build the JSON report row for one corroborated mutant observation.
-#[expect(
-    clippy::indexing_slicing,
-    reason = "JSON object keys are created and assigned on this row"
-)]
+/// Build the typed report row for one corroborated mutant observation.
 fn format_mutant_row(
     item: &Planned,
     observation: &Observation,
     sources: &BTreeMap<SourcePath, String>,
-) -> Value {
-    let (outcome, suites) = observation.evidence.report_labels();
+) -> MutantReport {
     let candidate = &item.challenge.candidate;
-    let mut row = json!({
-        "id": observation.id,
-        "file": candidate.file,
-        "function": item.function,
-        "original": candidate.substitution.original(),
-        "replacement": candidate.substitution.replacement(),
-        "outcome": outcome,
-        "closed": observation.evidence.closed(),
-        "evidence": observation.evidence,
-        "detail": observation.detail,
-    });
-    if let Some(location) = sources
+    let location = sources
         .get(&candidate.file)
-        .and_then(|text| byte_offset_location(text, *candidate.substitution.span().start()))
-    {
-        row["line"] = json!(location.line.get());
-        row["column"] = json!(location.column.get());
+        .and_then(|text| byte_offset_location(text, *candidate.substitution.span().start()));
+    MutantReport {
+        detail: observation.detail.clone(),
+        evidence: observation.evidence,
+        file: candidate.file.clone(),
+        function: item.function.clone(),
+        id: observation.id.clone(),
+        location,
+        original: candidate.substitution.original().to_owned(),
+        replacement: candidate.substitution.replacement().to_owned(),
     }
-    if let Some((unit, property)) = suites {
-        row["unit"] = json!(unit);
-        row["property"] = json!(property);
-    }
-    row
 }
 
 /// Publish only observations attributable to a mutation in this run.
@@ -1911,7 +1896,11 @@ fn results(
             }
         }
         closed &= observation.evidence.closed();
-        rows.push(format_mutant_row(&item, &observation, sources));
+        rows.push(serde_json::to_value(format_mutant_row(
+            &item,
+            &observation,
+            sources,
+        ))?);
     }
     if !unconfirmed_claims.is_empty() {
         failures.push(AttributionFailure::PolicyLintMissing(unconfirmed_claims));
