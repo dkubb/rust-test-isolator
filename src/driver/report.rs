@@ -3,6 +3,7 @@
 use crate::workspace::NonProductionReason;
 use core::fmt::{self, Display};
 use core::num::NonZeroUsize;
+use serde::{Serialize, Serializer};
 use std::path::PathBuf;
 
 /// Closed classification explaining why diff scoping skipped a non-production file.
@@ -36,8 +37,18 @@ impl Display for SkipReason {
     }
 }
 
+impl Serialize for SkipReason {
+    #[inline]
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
 /// A changed path outside testable workspace production targets that diff scoping skipped cleanly.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct SkippedFile {
     /// Workspace-relative path of the skipped change.
     pub path: PathBuf,
@@ -57,7 +68,7 @@ pub struct SourceLocation {
 #[cfg(test)]
 mod tests {
     mod skip_reason {
-        use super::super::SkipReason;
+        use super::super::{SkipReason, SkippedFile};
         use crate::workspace::NonProductionReason;
 
         const ALL: [(SkipReason, &str); 5] = [
@@ -103,13 +114,41 @@ mod tests {
                 }
             }
         }
+
+        mod serialize {
+            #![expect(
+                clippy::expect_used,
+                reason = "JSON serialization of SkipReason and SkippedFile is infallible"
+            )]
+            use super::{ALL, SkippedFile};
+            use serde_json::json;
+            use std::path::PathBuf;
+
+            #[test]
+            fn serializes_each_variant_and_skipped_file_with_exact_wire_keys() {
+                for (reason, expected) in ALL {
+                    assert_eq!(
+                        serde_json::to_value(reason).expect("serialize SkipReason"),
+                        json!(expected)
+                    );
+                    let file = SkippedFile {
+                        path: PathBuf::from("docs/notes.md"),
+                        reason,
+                    };
+                    assert_eq!(
+                        serde_json::to_value(&file).expect("serialize SkippedFile"),
+                        json!({"path": "docs/notes.md", "reason": expected})
+                    );
+                }
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod proptests {
     mod skip_reason {
-        use super::super::SkipReason;
+        use super::super::{SkipReason, SkippedFile};
         use crate::workspace::NonProductionReason;
         use proptest::test_runner::{Config, FileFailurePersistence};
 
@@ -179,6 +218,40 @@ mod proptests {
                                 format!("{prefix}:{expected}")
                             );
                         }
+                    }
+                }
+            }
+        }
+
+        mod serialize {
+            #![expect(
+                clippy::expect_used,
+                reason = "JSON serialization of SkipReason and SkippedFile is infallible"
+            )]
+            use super::{ALL, SkippedFile, config};
+            use proptest::prelude::*;
+            use serde_json::json;
+            use std::path::PathBuf;
+
+            proptest! {
+                #![proptest_config(config())]
+                #[test]
+                fn serializes_reason_and_skipped_file_for_every_variant(
+                    path in "[a-z]{1,6}/[a-z]{1,6}\\.txt",
+                ) {
+                    for (reason, expected) in ALL {
+                        prop_assert_eq!(
+                            serde_json::to_value(reason).expect("serialize SkipReason"),
+                            json!(expected)
+                        );
+                        let skipped = SkippedFile {
+                            path: PathBuf::from(&path),
+                            reason,
+                        };
+                        prop_assert_eq!(
+                            serde_json::to_value(&skipped).expect("serialize SkippedFile"),
+                            json!({"path": path, "reason": expected})
+                        );
                     }
                 }
             }
