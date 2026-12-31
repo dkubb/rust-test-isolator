@@ -7,7 +7,7 @@ use crate::coverage::{CoverageRow, TestsReport};
 use crate::mutation::MutantId;
 use crate::selection::{FunctionIdentity, TestPrefix};
 use crate::workspace::{NonProductionReason, PackageName, SourcePath, TargetName};
-use crate::{CheckEvidence, PropertyOutcome, UnitOutcome};
+use crate::{CheckEvidence, NonBlankText, PropertyOutcome, UnitOutcome};
 use core::fmt::{self, Display};
 use core::num::NonZeroUsize;
 use serde::{Serialize, Serializer};
@@ -272,6 +272,54 @@ pub struct ScopeEntry {
     pub target: TargetName,
     /// Attributable unit test prefixes.
     pub unit_prefixes: Vec<TestPrefix>,
+}
+
+/// Isolated coverage and mutation evidence collected during verification modes.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct VerificationEvidence {
+    /// Per-function isolated coverage rows when coverage executed.
+    pub coverage: Option<Vec<CoverageRow>>,
+    /// Corroborated mutation observations emitted by the campaign.
+    pub mutants: Vec<MutantReport>,
+    /// Selected production functions whose spans yielded zero viable mutation sites.
+    pub zero_mutant_functions: Vec<ZeroMutantFunction>,
+}
+
+/// Mutually exclusive execution evidence recorded for a run: either fast aggregate tests or coverage/mutation verification.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RunEvidence {
+    /// Aggregate test-only verification summary when fast test mode executed.
+    FastTests(TestsReport),
+    /// Isolated coverage and/or mutation evidence when verification mode executed.
+    Verification(VerificationEvidence),
+}
+
+/// Confirmed evidence retained on a completed or incomplete run report.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RetainedEvidence {
+    /// Mutually exclusive fast-test or verification evidence payload.
+    pub detail: RunEvidence,
+    /// Source-independent foundation checks attested for declaration changes.
+    pub foundation_checks: Vec<NonBlankText>,
+    /// Non-production files skipped cleanly during diff scoping.
+    pub skipped: Vec<SkippedFile>,
+}
+
+impl RetainedEvidence {
+    /// Construct an empty verification evidence container with no checks, rows, or skipped files.
+    #[inline]
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            detail: RunEvidence::Verification(VerificationEvidence {
+                coverage: None,
+                mutants: Vec::new(),
+                zero_mutant_functions: Vec::new(),
+            }),
+            foundation_checks: Vec::new(),
+            skipped: Vec::new(),
+        }
+    }
 }
 
 /// Typed foreground verification report returned by the driver and serialized at egress.
@@ -623,6 +671,29 @@ mod tests {
                         "function": "pkg::noop",
                         "reason": "no viable mutation sites",
                     })
+                );
+            }
+        }
+    }
+
+    mod retained_evidence {
+        mod empty {
+            use super::super::super::{RetainedEvidence, RunEvidence, VerificationEvidence};
+
+            #[test]
+            fn constructs_empty_verification_evidence_with_no_checks_or_skips() {
+                let empty = RetainedEvidence::empty();
+                assert_eq!(
+                    empty,
+                    RetainedEvidence {
+                        detail: RunEvidence::Verification(VerificationEvidence {
+                            coverage: None,
+                            mutants: Vec::new(),
+                            zero_mutant_functions: Vec::new(),
+                        }),
+                        foundation_checks: Vec::new(),
+                        skipped: Vec::new(),
+                    }
                 );
             }
         }
@@ -1302,6 +1373,44 @@ mod proptests {
                             "function": func,
                             "reason": "no viable mutation sites",
                         })
+                    );
+                }
+            }
+        }
+    }
+
+    mod retained_evidence {
+        mod empty {
+            use super::super::super::{RetainedEvidence, RunEvidence, VerificationEvidence};
+            use proptest::prelude::*;
+            use proptest::test_runner::{Config, FileFailurePersistence};
+
+            fn config() -> Config {
+                Config {
+                    cases: 16,
+                    failure_persistence: Some(Box::new(FileFailurePersistence::Direct(
+                        "proptest-regressions/lib.txt",
+                    ))),
+                    ..Config::default()
+                }
+            }
+
+            proptest! {
+                #![proptest_config(config())]
+                #[test]
+                fn always_constructs_identical_empty_verification_container(_seed in any::<u8>()) {
+                    let empty = RetainedEvidence::empty();
+                    prop_assert_eq!(
+                        empty,
+                        RetainedEvidence {
+                            detail: RunEvidence::Verification(VerificationEvidence {
+                                coverage: None,
+                                mutants: Vec::new(),
+                                zero_mutant_functions: Vec::new(),
+                            }),
+                            foundation_checks: Vec::new(),
+                            skipped: Vec::new(),
+                        }
                     );
                 }
             }
