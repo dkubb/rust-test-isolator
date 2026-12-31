@@ -3186,6 +3186,11 @@ mod tests {
         }
 
         #[test]
+        fn withdraws_foundation_claims_when_journal_rejects_blank_receipt() -> TestResult {
+            test_support::foundation_journal_rejection()
+        }
+
+        #[test]
         fn verifies_selected_source_and_reports_independent_outcomes() -> TestResult {
             test_support::campaign("parse", 0, false)?;
             test_support::campaign("encode", u8::MAX, true)
