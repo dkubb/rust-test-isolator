@@ -766,6 +766,58 @@ impl Serialize for Metrics {
     }
 }
 
+/// Combined unit and property coverage outcome for one public function.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CombinedCoverage {
+    /// Merged profile produced LLVM coverage metrics.
+    Measured(Metrics),
+    /// Neither unit nor property tests matched this function.
+    NoMatchingTests,
+}
+
+impl CombinedCoverage {
+    /// Whether combined unit and property execution covered every axis.
+    #[inline]
+    #[must_use]
+    pub const fn is_covered(self) -> bool {
+        match self {
+            Self::Measured(metrics) => metrics.is_complete(),
+            Self::NoMatchingTests => false,
+        }
+    }
+}
+
+impl Serialize for CombinedCoverage {
+    #[inline]
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        #[derive(Serialize)]
+        struct Wire {
+            covered: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            metrics: Option<Metrics>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            reason: Option<&'static str>,
+        }
+
+        match *self {
+            Self::Measured(metrics) => Wire {
+                covered: metrics.is_complete(),
+                metrics: Some(metrics),
+                reason: None,
+            },
+            Self::NoMatchingTests => Wire {
+                covered: false,
+                metrics: None,
+                reason: Some("no matching unit or property tests found"),
+            },
+        }
+        .serialize(serializer)
+    }
+}
+
 /// Extract human-readable compiler diagnostics from a failed `--message-format=json` Cargo build,
 /// omitting raw `compiler-artifact` and build-lifecycle JSON lines.
 fn build_diagnostic(output: &Output) -> String {
@@ -5159,6 +5211,78 @@ pub fn poisoned(x: i32) -> i32 {{\n    x\n}}\n\n\
 mod tests {
     //! Unit tests for isolated coverage calculation and execution.
 
+    mod combined_coverage {
+        #![expect(
+            clippy::expect_used,
+            reason = "fixed test axis counts satisfy missed <= total and JSON serialization is infallible"
+        )]
+        use super::super::{AxisCoverage, CombinedCoverage, FunctionHit, Metrics};
+        use serde_json::json;
+
+        mod is_covered {
+            use super::{AxisCoverage, CombinedCoverage, FunctionHit, Metrics};
+
+            #[test]
+            fn true_only_when_measured_and_complete() {
+                let complete = Metrics {
+                    branches: AxisCoverage::try_new(0, 2).expect("0 <= 2"),
+                    function: FunctionHit::Hit,
+                    lines: AxisCoverage::try_new(0, 3).expect("0 <= 3"),
+                    regions: AxisCoverage::try_new(0, 4).expect("0 <= 4"),
+                };
+                let incomplete = Metrics {
+                    lines: AxisCoverage::try_new(1, 3).expect("1 <= 3"),
+                    ..complete
+                };
+                assert!(CombinedCoverage::Measured(complete).is_covered());
+                assert!(!CombinedCoverage::Measured(incomplete).is_covered());
+                assert!(!CombinedCoverage::NoMatchingTests.is_covered());
+            }
+        }
+
+        mod serialize {
+            use super::{AxisCoverage, CombinedCoverage, FunctionHit, Metrics, json};
+
+            #[test]
+            fn serializes_measured_and_missing_variants_with_exact_wire_keys() {
+                let complete = Metrics {
+                    branches: AxisCoverage::try_new(0, 2).expect("0 <= 2"),
+                    function: FunctionHit::Hit,
+                    lines: AxisCoverage::try_new(0, 3).expect("0 <= 3"),
+                    regions: AxisCoverage::try_new(0, 4).expect("0 <= 4"),
+                };
+                assert_eq!(
+                    serde_json::to_value(CombinedCoverage::Measured(complete))
+                        .expect("serialize measured"),
+                    json!({
+                        "covered": true,
+                        "metrics": complete,
+                    })
+                );
+                let incomplete = Metrics {
+                    branches: AxisCoverage::try_new(1, 2).expect("1 <= 2"),
+                    ..complete
+                };
+                assert_eq!(
+                    serde_json::to_value(CombinedCoverage::Measured(incomplete))
+                        .expect("serialize incomplete"),
+                    json!({
+                        "covered": false,
+                        "metrics": incomplete,
+                    })
+                );
+                assert_eq!(
+                    serde_json::to_value(CombinedCoverage::NoMatchingTests)
+                        .expect("serialize no matching tests"),
+                    json!({
+                        "covered": false,
+                        "reason": "no matching unit or property tests found",
+                    })
+                );
+            }
+        }
+    }
+
     mod metrics {
         //! Unit tests for `AxisCoverage`, `FunctionHit`, and `Metrics`.
         #![expect(
@@ -7189,6 +7313,154 @@ mod proptests {
         clippy::unseparated_literal_suffix,
         reason = "proptest strategies use compact numeric range bounds"
     )]
+
+    mod combined_coverage {
+        #![expect(
+            clippy::disallowed_methods,
+            clippy::expect_used,
+            reason = "synthetic totals stay bounded above missed counts and JSON serialization is infallible"
+        )]
+        use super::super::{AxisCoverage, CombinedCoverage, FunctionHit, Metrics};
+        use proptest::prelude::*;
+        use proptest::test_runner::Config;
+        use serde_json::json;
+
+        mod is_covered {
+            use super::{
+                AxisCoverage, CombinedCoverage, Config, FunctionHit, Metrics, any, proptest,
+            };
+
+            proptest! {
+                #![proptest_config(Config::with_cases(32))]
+                #[test]
+                fn matches_metrics_completeness_and_rejects_missing(
+                    hit in any::<bool>(),
+                    lm in 0usize..5,
+                    lextra in 0usize..5,
+                    rm in 0usize..5,
+                    rextra in 0usize..5,
+                    bm in 0usize..5,
+                    bextra in 0usize..5,
+                ) {
+                    let metrics = Metrics {
+                        branches: AxisCoverage::try_new(bm, bm.saturating_add(bextra))
+                            .expect("valid"),
+                        function: if hit {
+                            FunctionHit::Hit
+                        } else {
+                            FunctionHit::Missed
+                        },
+                        lines: AxisCoverage::try_new(lm, lm.saturating_add(lextra)).expect("valid"),
+                        regions: AxisCoverage::try_new(rm, rm.saturating_add(rextra))
+                            .expect("valid"),
+                    };
+                    let complete = Metrics {
+                        branches: AxisCoverage::try_new(0, bextra).expect("valid"),
+                        function: FunctionHit::Hit,
+                        lines: AxisCoverage::try_new(0, lextra).expect("valid"),
+                        regions: AxisCoverage::try_new(0, rextra).expect("valid"),
+                    };
+                    assert!(CombinedCoverage::Measured(complete).is_covered());
+                    assert_eq!(
+                        CombinedCoverage::Measured(metrics).is_covered(),
+                        metrics.is_complete()
+                    );
+                    assert!(!CombinedCoverage::NoMatchingTests.is_covered());
+                }
+            }
+        }
+
+        mod serialize {
+            use super::{
+                AxisCoverage, CombinedCoverage, Config, FunctionHit, Metrics, any, json, proptest,
+            };
+
+            proptest! {
+                #![proptest_config(Config::with_cases(32))]
+                #[test]
+                fn emits_exact_wire_schema_for_measured_and_missing(
+                    hit in any::<bool>(),
+                    lm in 0usize..5,
+                    lextra in 1usize..5,
+                    rm in 0usize..5,
+                    rextra in 1usize..5,
+                    bm in 0usize..5,
+                    bextra in 1usize..5,
+                ) {
+                    let complete = Metrics {
+                        branches: AxisCoverage::try_new(0, bextra).expect("valid"),
+                        function: FunctionHit::Hit,
+                        lines: AxisCoverage::try_new(0, lextra).expect("valid"),
+                        regions: AxisCoverage::try_new(0, rextra).expect("valid"),
+                    };
+                    assert_eq!(
+                        serde_json::to_value(CombinedCoverage::Measured(complete))
+                            .expect("serialize complete"),
+                        json!({
+                            "covered": true,
+                            "metrics": complete,
+                        })
+                    );
+                    for single_miss in [
+                        Metrics {
+                            function: FunctionHit::Missed,
+                            ..complete
+                        },
+                        Metrics {
+                            lines: AxisCoverage::try_new(1, lextra).expect("1 <= lextra"),
+                            ..complete
+                        },
+                        Metrics {
+                            regions: AxisCoverage::try_new(1, rextra).expect("1 <= rextra"),
+                            ..complete
+                        },
+                        Metrics {
+                            branches: AxisCoverage::try_new(1, bextra).expect("1 <= bextra"),
+                            ..complete
+                        },
+                    ] {
+                        assert_eq!(
+                            serde_json::to_value(CombinedCoverage::Measured(single_miss))
+                                .expect("serialize single-axis miss"),
+                            json!({
+                                "covered": false,
+                                "metrics": single_miss,
+                            })
+                        );
+                    }
+                    let metrics = Metrics {
+                        branches: AxisCoverage::try_new(bm, bm.saturating_add(bextra))
+                            .expect("valid"),
+                        function: if hit {
+                            FunctionHit::Hit
+                        } else {
+                            FunctionHit::Missed
+                        },
+                        lines: AxisCoverage::try_new(lm, lm.saturating_add(lextra))
+                            .expect("valid"),
+                        regions: AxisCoverage::try_new(rm, rm.saturating_add(rextra))
+                            .expect("valid"),
+                    };
+                    assert_eq!(
+                        serde_json::to_value(CombinedCoverage::Measured(metrics))
+                            .expect("serialize measured"),
+                        json!({
+                            "covered": metrics.is_complete(),
+                            "metrics": metrics,
+                        })
+                    );
+                    assert_eq!(
+                        serde_json::to_value(CombinedCoverage::NoMatchingTests)
+                            .expect("serialize missing"),
+                        json!({
+                            "covered": false,
+                            "reason": "no matching unit or property tests found",
+                        })
+                    );
+                }
+            }
+        }
+    }
 
     mod metrics {
         //! Property tests for `AxisCoverage` and `Metrics`.
