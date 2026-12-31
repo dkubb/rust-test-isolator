@@ -4,30 +4,81 @@
     reason = "suite namespaces correspond to the public operations under test"
 )]
 mod capture {
-    use super::super::Receipt;
+    use super::super::{
+        BTreeMap, CompilerConfiguration, ExpansionPhase, ExpansionPresence, Receipt,
+        ReceiptFormatVersion, ToolBlobs, VerusConfiguration, VerusLibName,
+    };
+    use crate::NonBlankText;
+    use crate::checkout::{GitBlobId, GitTreeId};
     use proptest::prelude::any;
-    use serde_json::{from_value, json, to_value};
+    use proptest::test_runner::TestCaseError;
+    use serde_json::{from_slice, from_value, json, to_value, to_vec};
 
     proptest::proptest! {
         #![proptest_config(super::super::test_support::cases())]
         #[test]
-        fn accepts_only_full_lowercase_tree_ids(sha1 in "[0-9a-f]{40}", sha256 in "[0-9a-f]{64}") {
+        fn accepts_only_full_lowercase_tree_ids(
+            sha1 in "[0-9a-f]{40}",
+            sha256 in "[0-9a-f]{64}",
+            has_cargo in any::<bool>(),
+            custom_env in any::<bool>(),
+            has_verus in any::<bool>(),
+        ) {
+            let config = |blob: &str| {
+                json!({
+                    "cargo_configs": {},
+                    "custom_env": custom_env,
+                    "rustc_version": "rustc 1.100.1",
+                    "tool_blobs": {
+                        "cargo": blob,
+                        "cargo_launcher": blob,
+                        "producer": blob,
+                        "rustc": blob,
+                        "rustc_launcher": blob,
+                    },
+                    "verus": null,
+                })
+            };
             let read = |tree: &str, project: &str| {
                 from_value::<Receipt>(json!({
+                    "format_version": "v2",
                     "tree": tree,
-                    "configuration": {},
+                    "configuration": config(&sha1),
                     "project": project,
                     "expansions": {},
                 }))
             };
             for valid in [&sha1, &sha256] {
-                let parsed = read(valid, &sha1);
-                proptest::prop_assert!(
-                    parsed
-                        .and_then(to_value)
-                        .is_ok_and(|encoded| encoded.get("tree") == Some(&json!(valid)))
-                );
+                let receipt =
+                    read(valid, &sha1).map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let encoded =
+                    to_vec(&receipt).map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let decoded: Receipt =
+                    from_slice(&encoded).map_err(|err| TestCaseError::fail(err.to_string()))?;
+                proptest::prop_assert_eq!(&decoded, &receipt);
+                let reencoded =
+                    to_vec(&decoded).map_err(|err| TestCaseError::fail(err.to_string()))?;
+                proptest::prop_assert_eq!(reencoded, encoded);
+                let encoded_val =
+                    to_value(&receipt).map_err(|err| TestCaseError::fail(err.to_string()))?;
+                proptest::prop_assert_eq!(encoded_val.get("tree").cloned(), Some(json!(valid)));
             }
+            // Legacy flat-map receipts without format_version and unknown expansion phases are rejected.
+            let legacy = from_value::<Receipt>(json!({
+                "tree": &sha1,
+                "configuration": {},
+                "project": &sha1,
+                "expansions": {},
+            }));
+            proptest::prop_assert!(legacy.is_err());
+            let unexpected_phase = from_value::<Receipt>(json!({
+                "format_version": "v2",
+                "tree": &sha1,
+                "configuration": config(&sha1),
+                "project": &sha1,
+                "expansions": {"library": &sha1, "tests": &sha1, "unexpected_phase": &sha1},
+            }));
+            proptest::prop_assert!(unexpected_phase.is_err());
             let oversized = format!("{sha1}0");
             let upper = format!("A{}", sha1.get(1..).unwrap_or(""));
             let non_hex = format!("g{}", sha256.get(1..).unwrap_or(""));
@@ -35,6 +86,81 @@ mod capture {
                 proptest::prop_assert!(read(&invalid, &sha1).is_err());
                 proptest::prop_assert!(read(&sha1, &invalid).is_err());
             }
+
+            let tree = GitTreeId::try_new(sha1.clone())
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+            let blob = GitBlobId::try_new(sha1)
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+            let blob_alt = GitBlobId::try_new(sha256)
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+            let version = NonBlankText::try_new("rustc 1.100.1".to_owned())
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+            let cfg_path = NonBlankText::try_new(".cargo/config.toml".to_owned())
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+            let lib_name = VerusLibName::try_new("libverus_builtin.rlib".to_owned())
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+            let mut cargo_configs = BTreeMap::new();
+            if has_cargo {
+                cargo_configs.insert(cfg_path, blob_alt.clone());
+            }
+            let verus = has_verus.then(|| VerusConfiguration {
+                cargo_verus: blob.clone(),
+                libs: BTreeMap::from([(lib_name, blob_alt.clone())]),
+                libvstd: blob_alt.clone(),
+                rust_verify: blob.clone(),
+                solver: blob_alt.clone(),
+                version_json: blob.clone(),
+                verus: blob_alt.clone(),
+                vstd_vir: blob.clone(),
+            });
+            let structured = CompilerConfiguration {
+                cargo_configs,
+                custom_env,
+                rustc_version: version,
+                tool_blobs: ToolBlobs {
+                    cargo: blob.clone(),
+                    cargo_launcher: blob_alt.clone(),
+                    producer: blob.clone(),
+                    rustc: blob_alt.clone(),
+                    rustc_launcher: blob.clone(),
+                },
+                verus,
+            };
+            proptest::prop_assert_eq!(
+                structured.allows_closed_source_qualification(),
+                !has_cargo && !custom_env && !has_verus
+            );
+            proptest::prop_assert_eq!(structured.matches_verification_mode(has_verus), true);
+            proptest::prop_assert_eq!(structured.matches_verification_mode(!has_verus), false);
+            let mut expansions = BTreeMap::from([
+                (ExpansionPhase::Library, blob.clone()),
+                (ExpansionPhase::Tests, blob_alt.clone()),
+            ]);
+            if has_verus {
+                expansions.insert(ExpansionPhase::Verus, blob);
+            }
+            let full_receipt = Receipt {
+                configuration: structured,
+                expansions,
+                format_version: ReceiptFormatVersion::V2,
+                project: blob_alt,
+                tree,
+            };
+            let wire =
+                to_vec(&full_receipt).map_err(|err| TestCaseError::fail(err.to_string()))?;
+            let roundtripped: Receipt =
+                from_slice(&wire).map_err(|err| TestCaseError::fail(err.to_string()))?;
+            proptest::prop_assert_eq!(&roundtripped, &full_receipt);
+            let reencoded =
+                to_vec(&roundtripped).map_err(|err| TestCaseError::fail(err.to_string()))?;
+            proptest::prop_assert_eq!(reencoded, wire);
+            let presence = ExpansionPresence {
+                has_library: true,
+                has_tests: true,
+                has_verus,
+            };
+            proptest::prop_assert_eq!(presence.is_complete(has_verus), true);
+            proptest::prop_assert_eq!(presence.is_complete(!has_verus), false);
         }
     }
 
@@ -179,8 +305,44 @@ mod qualify {
     proptest::proptest! {
         #![proptest_config(super::super::test_support::cases())]
         #[test]
-        fn enforces_closed_inventory_and_environment_gates(suffix in "[A-Z][a-z]{1,6}") {
-            super::super::test_support::qualify_contract(&format!("Fresh{suffix}"));
+        fn enforces_closed_source_inventory(suffix in "[A-Z][a-z]{1,6}") {
+            super::super::test_support::qualify_inventory(&format!("Fresh{suffix}"));
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(super::super::test_support::cases())]
+        #[test]
+        fn qualifies_clean_closed_library_without_receipt(suffix in "[A-Z][a-z]{1,6}") {
+            super::super::test_support::qualify_clean_environment(&format!("Fresh{suffix}"));
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(super::super::test_support::cases())]
+        #[test]
+        fn requires_parent_evidence_with_cargo_config(suffix in "[A-Z][a-z]{1,6}") {
+            super::super::test_support::qualify_cargo_config_gate(&format!("Fresh{suffix}"));
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(super::super::test_support::cases())]
+        #[test]
+        fn requires_parent_evidence_with_custom_env(suffix in "[A-Z][a-z]{1,6}") {
+            super::super::test_support::qualify_custom_env_gate(&format!("Fresh{suffix}"));
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(super::super::test_support::cases())]
+        #[test]
+        fn accepts_valid_parent_evidence_env_and_rejects_invalid_encoding(
+            suffix in "[A-Z][a-z]{1,6}",
+        ) {
+            let name = format!("Fresh{suffix}");
+            super::super::test_support::qualify_with_parent_evidence_receipt(&name);
+            super::super::test_support::qualify_with_invalid_evidence_encoding(&name);
         }
     }
 }
@@ -211,6 +373,39 @@ mod cargo_field {
                                 format!("{prefix}{field}"),
                                 format!("{prefix}{expected}")
                             );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+mod valid_verus_lib_name {
+    mod predicate {
+        mod check {
+            mod str {
+                use crate::nominal::{BadVerusLibName, ValidVerusLibName, test_support::cases};
+                use proptest::prelude::*;
+                use verin::Predicate as _;
+
+                proptest! {
+                    #![proptest_config(cases())]
+                    #[test]
+                    fn classifies_generated_flat_and_rejected_verus_lib_names(
+                        suffix in "[a-z0-9._-]{1,16}",
+                    ) {
+                        let valid = format!("libverus_{suffix}");
+                        prop_assert_eq!(ValidVerusLibName::check(&valid), Ok(()));
+                        for invalid in [
+                            String::new(),
+                            "libverus_".to_owned(),
+                            format!("other_{suffix}"),
+                            format!("libverus_{suffix}/sub"),
+                            format!("libverus_{suffix}\\sub"),
+                            format!("libverus_{suffix}\0sub"),
+                        ] {
+                            prop_assert_eq!(ValidVerusLibName::check(&invalid), Err(BadVerusLibName));
                         }
                     }
                 }

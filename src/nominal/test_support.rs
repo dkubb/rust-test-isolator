@@ -6,11 +6,12 @@ use super::{
     Checkout, CheckoutError, GitTreeId, NominalError, Receipt, capture, enforced, expand_verus,
     git, object, store,
 };
+use crate::checkout::GitBlobId;
 use core::iter;
 use proptest::test_runner::{Config, FileFailurePersistence};
 use std::ffi::OsString;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Reuse the project's declared destination for replayable failing seeds.
@@ -70,36 +71,68 @@ fn previous(root: &Path, name: &str, word: &str) -> String {
 
 /// Inspect the actual configuration blobs and distinguish the two compiled targets.
 fn contents(root: &Path, receipt: &Receipt) {
+    use crate::NonBlankText;
     use std::env;
-    let config = root.join(".cargo/config.toml");
-    for (key, path) in [
-        (format!("config {}", config.display()), config),
-        (
-            String::from("producer"),
-            env::current_exe().expect("test binary"),
-        ),
+
+    assert_eq!(receipt.format_version, super::ReceiptFormatVersion::V2);
+    let config_path = root.join(".cargo/config.toml");
+    let config_key = NonBlankText::try_new(config_path.display().to_string()).expect("config key");
+    let expected_config = git(
+        root,
+        &[
+            "hash-object",
+            "--no-filters",
+            config_path.to_str().expect("path"),
+        ],
+    )
+    .expect("Git hash");
+    assert_eq!(
+        receipt
+            .configuration
+            .cargo_configs
+            .get(&config_key)
+            .expect("cargo config binding")
+            .as_inner(),
+        str::from_utf8(&expected_config)
+            .expect("hash bytes")
+            .trim_end()
+    );
+    let exe_path = env::current_exe().expect("test binary");
+    let expected_producer = git(
+        root,
+        &[
+            "hash-object",
+            "--no-filters",
+            exe_path.to_str().expect("path"),
+        ],
+    )
+    .expect("Git hash");
+    assert_eq!(
+        receipt.configuration.tool_blobs.producer.as_inner(),
+        str::from_utf8(&expected_producer)
+            .expect("hash bytes")
+            .trim_end()
+    );
+    for blob in [
+        &receipt.configuration.tool_blobs.rustc,
+        &receipt.configuration.tool_blobs.cargo,
+        &receipt.configuration.tool_blobs.rustc_launcher,
+        &receipt.configuration.tool_blobs.cargo_launcher,
     ] {
-        let expected = git(
-            root,
-            &["hash-object", "--no-filters", path.to_str().expect("path")],
-        )
-        .expect("Git hash");
-        assert_eq!(
-            receipt
-                .configuration
-                .get(&key)
-                .expect("configuration binding"),
-            str::from_utf8(&expected).expect("hash bytes").trim_end()
-        );
-    }
-    for name in ["rustc", "cargo", "rustc launcher", "cargo launcher"] {
         assert!(
-            receipt.configuration.get(name).is_some_and(
-                |hash| hash.len() >= 40 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-            ),
-            "{name}"
+            blob.as_inner().len() >= 40
+                && blob.as_inner().bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "{blob}"
         );
     }
+    assert!(
+        receipt
+            .configuration
+            .rustc_version
+            .as_inner()
+            .contains("rustc ")
+    );
+    assert_eq!(receipt.configuration.verus, None);
     for (phase, identity) in &receipt.expansions {
         let bytes = git(root, &["cat-file", "blob", identity.as_inner()]).expect("expansion");
         let text = str::from_utf8(&bytes).expect("Rust source");
@@ -152,9 +185,88 @@ fn assert_parent_evidence_required(
     ));
 }
 
+/// Assert mutated tree, compiler-config, and expansion-set receipts fail with specific variants.
+fn assert_mutated_receipts(
+    root: &Path,
+    checkout: &Checkout,
+    names: &BTreeSet<String>,
+    receipt: &mut Receipt,
+) {
+    use core::mem::replace;
+
+    let wrong = GitTreeId::try_new("0".repeat(checkout.tree().as_inner().len()))
+        .expect("valid tree spelling");
+    let initial = replace(&mut receipt.tree, wrong);
+    let invalid =
+        store(root, &serde_json::to_vec(&receipt).expect("encoding")).expect("wrong receipt");
+    assert!(matches!(
+        enforced(checkout, "HEAD", names, Some(invalid.as_inner())).expect_err("incorrect tree"),
+        NominalError::DifferentSourceTree
+    ));
+    receipt.tree = initial;
+
+    let mut mutated_config = receipt.clone();
+    let original_producer = mutated_config.configuration.tool_blobs.producer.as_inner();
+    let flipped_prefix = if original_producer.starts_with('a') {
+        'b'
+    } else {
+        'a'
+    };
+    let distinct_producer = format!(
+        "{flipped_prefix}{}",
+        original_producer.get(1..).expect("40-hex blob suffix")
+    );
+    mutated_config.configuration.tool_blobs.producer =
+        GitBlobId::try_new(distinct_producer).expect("valid distinct blob");
+    let changed_cfg = store(
+        root,
+        &serde_json::to_vec(&mutated_config).expect("encoding mutated config"),
+    )
+    .expect("mutated config receipt");
+    assert!(matches!(
+        enforced(checkout, "HEAD", names, Some(changed_cfg.as_inner()))
+            .expect_err("mutated producer blob rejected"),
+        NominalError::CompilerConfigChanged
+    ));
+
+    let empty_blob = store(root, b"").expect("empty blob");
+    let mut empty_expansion = receipt.clone();
+    empty_expansion
+        .expansions
+        .insert(super::ExpansionPhase::Library, empty_blob);
+    let empty_receipt = store(
+        root,
+        &serde_json::to_vec(&empty_expansion).expect("encoding empty expansion"),
+    )
+    .expect("empty expansion receipt");
+    let (binding_dir, binding_path) =
+        super::local_binding(root, &empty_receipt).expect("empty expansion binding");
+    fs::create_dir_all(&binding_dir).expect("empty expansion binding dir");
+    fs::write(
+        &binding_path,
+        super::ambient_inputs(root).expect("ambient inputs"),
+    )
+    .expect("write empty expansion binding");
+    assert!(matches!(
+        enforced(checkout, "HEAD", names, Some(empty_receipt.as_inner()))
+            .expect_err("empty expansion blob rejected"),
+        NominalError::MissingParentExpansion {
+            phase: super::ExpansionPhase::Library,
+        }
+    ));
+
+    receipt.expansions.remove(&super::ExpansionPhase::Tests);
+    let missing =
+        store(root, &serde_json::to_vec(&receipt).expect("encoding")).expect("incomplete receipt");
+    assert!(matches!(
+        enforced(checkout, "HEAD", names, Some(missing.as_inner()))
+            .expect_err("incomplete targets"),
+        NominalError::IncompleteEvidence
+    ));
+}
+
 /// Create the exact previous candidate tree without depending on system Git author settings.
 pub(super) fn receipt(name: &str, word: &str) {
-    use core::mem::replace;
     let temp = tempfile::tempdir().expect("fixture");
     let root = temp.path().canonicalize().expect("physical root");
     let source = previous(&root, name, word);
@@ -221,23 +333,7 @@ pub(super) fn receipt(name: &str, word: &str) {
         .expect_err("Rust normalizes the Kelvin sign to the ASCII identifier K"),
         NominalError::UnicodeNormalizationRequired
     ));
-    let wrong = GitTreeId::try_new("0".repeat(checkout.tree().as_inner().len()))
-        .expect("valid tree spelling");
-    let initial = replace(&mut receipt.tree, wrong);
-    let invalid =
-        store(&root, &serde_json::to_vec(&receipt).expect("encoding")).expect("wrong receipt");
-    assert!(matches!(
-        supplied(Some(invalid.as_inner())).expect_err("incorrect tree"),
-        NominalError::DifferentSourceTree
-    ));
-    receipt.tree = initial;
-    receipt.expansions.remove(&super::ExpansionPhase::Tests);
-    let missing =
-        store(&root, &serde_json::to_vec(&receipt).expect("encoding")).expect("incomplete receipt");
-    assert!(matches!(
-        supplied(Some(missing.as_inner())).expect_err("incomplete targets"),
-        NominalError::IncompleteEvidence
-    ));
+    assert_mutated_receipts(&root, &checkout, &names, &mut receipt);
     checkout.finish().expect("complete");
     fs::write(root.join("src/lib.rs"), format!("{source}\n")).expect("unsaved parent commit");
     assert!(matches!(
@@ -349,42 +445,95 @@ pub(super) fn unsupported_identifier(name: &str) {
 }
 
 /// Validate the verifier bundle and empty-`CARGO_HOME` fallback inside the isolated child process.
-fn verifier_child(root: &Path) {
+fn verifier_child(root: &Path, expect_mismatch: bool) {
+    use crate::NonBlankText;
+
     let checkout = Checkout::capture(root, &root.join("target"), &[]).expect("fixture checkout");
+    if expect_mismatch {
+        let err = super::configuration(&checkout, true)
+            .expect_err("mismatched cargo-verus installation must fail");
+        assert!(matches!(err, NominalError::VerusInstallMismatch), "{err:?}");
+        checkout.finish().expect("source intact");
+        return;
+    }
     let config = super::configuration(&checkout, true).expect("verified configuration");
     let bundle = super::verus_bundle(root).expect("selected verifier directory");
     assert_eq!(bundle, root.parent().expect("base").join("tools"));
     let home_config = root.parent().expect("base").join("home/.cargo/config.toml");
+    let home_key =
+        NonBlankText::try_new(home_config.display().to_string()).expect("home cargo config key");
     assert!(
-        config.contains_key(&format!("config {}", home_config.display())),
+        config.cargo_configs.contains_key(&home_key),
         "empty CARGO_HOME must fall back to HOME/.cargo"
     );
-    for (key, file) in [
-        ("verus verus", "verus"),
-        ("verus cargo-verus", "cargo-verus"),
-        ("verus rust_verify", "rust_verify"),
-        ("verus vstd.vir", "vstd.vir"),
-        ("verus libvstd.rlib", "libvstd.rlib"),
-        ("verus version.json", "version.json"),
-        ("libverus_builtin.rlib", "libverus_builtin.rlib"),
-        (
-            "libverus_builtin_macros.dylib",
-            "libverus_builtin_macros.dylib",
-        ),
-        ("verus solver", "solver"),
-    ] {
+    assert!(!config.allows_closed_source_qualification());
+    assert!(config.matches_verification_mode(true));
+    assert!(!config.matches_verification_mode(false));
+    let verus = config.verus.as_ref().expect("verified Verus configuration");
+    let hash_file = |file: &str| {
         let path = bundle.join(file);
         let id = git(
             root,
             &["hash-object", "--no-filters", path.to_str().expect("path")],
         )
         .expect("hash");
+        str::from_utf8(&id).expect("digest").trim_end().to_owned()
+    };
+    assert_eq!(verus.verus.as_inner(), &hash_file("verus"));
+    assert_eq!(verus.cargo_verus.as_inner(), &hash_file("cargo-verus"));
+    assert_eq!(verus.rust_verify.as_inner(), &hash_file("rust_verify"));
+    assert_eq!(verus.vstd_vir.as_inner(), &hash_file("vstd.vir"));
+    assert_eq!(verus.libvstd.as_inner(), &hash_file("libvstd.rlib"));
+    assert_eq!(verus.version_json.as_inner(), &hash_file("version.json"));
+    assert_eq!(verus.solver.as_inner(), &hash_file("solver"));
+    for lib_file in ["libverus_builtin.rlib", "libverus_builtin_macros.dylib"] {
+        let lib_key = super::VerusLibName::try_new(lib_file.to_owned()).expect("valid lib name");
         assert_eq!(
-            config.get(key).expect("record actual verifier input"),
-            str::from_utf8(&id).expect("digest").trim_end()
+            verus
+                .libs
+                .get(&lib_key)
+                .expect("record actual verifier support lib")
+                .as_inner(),
+            &hash_file(lib_file)
         );
     }
     checkout.finish().expect("source intact");
+}
+
+/// Run one isolated `identifies_the_selected_verifier` child process with the given `PATH`.
+fn run_verifier_child(
+    root: &Path,
+    fake_home: &Path,
+    solver: &Path,
+    search: &OsString,
+    expect_mismatch: bool,
+) {
+    use std::env;
+    let mut cmd = Command::new(env::current_exe().expect("test program"));
+    cmd.args([
+        "--exact",
+        "nominal::tests::capture::identifies_the_selected_verifier",
+        "--nocapture",
+    ])
+    .env("RTI_TEST_PARENT_VERIFIER", root)
+    .env("HOME", fake_home)
+    .env("CARGO_HOME", "")
+    .env("VERUS_Z3_PATH", solver)
+    .env("PATH", search);
+    if expect_mismatch {
+        cmd.env("RTI_TEST_VERIFIER_MISMATCH", "1");
+    }
+    if env::var_os("RUSTUP_HOME").is_none()
+        && let Some(real_home) = env::var_os("HOME")
+    {
+        cmd.env("RUSTUP_HOME", PathBuf::from(real_home).join(".rustup"));
+    }
+    let out = cmd.output().expect("independent verifier selection");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 /// Check every selected verifier input against a fixture installation without invoking Z3.
@@ -400,7 +549,7 @@ pub(super) fn verifier_identity(word: &str) {
             fs::write(target, digest).expect("record ambient input fingerprint");
             return;
         }
-        verifier_child(root);
+        verifier_child(root, env::var_os("RTI_TEST_VERIFIER_MISMATCH").is_some());
         return;
     }
     let temp = tempfile::tempdir().expect("scratch");
@@ -444,24 +593,23 @@ pub(super) fn verifier_identity(word: &str) {
             .chain(env::split_paths(&path)),
     )
     .expect("PATH");
-    let out = Command::new(env::current_exe().expect("test program"))
-        .args([
-            "--exact",
-            "nominal::tests::capture::identifies_the_selected_verifier",
-            "--nocapture",
-        ])
-        .env(control, &root)
-        .env("HOME", &fake_home)
-        .env("CARGO_HOME", "")
-        .env("VERUS_Z3_PATH", tools.join("solver"))
-        .env("PATH", search)
-        .output()
-        .expect("independent verifier selection");
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let solver = tools.join("solver");
+    run_verifier_child(&root, &fake_home, &solver, &search, false);
+
+    let mismatch_dir = base.join("mismatch-tools");
+    fs::create_dir_all(&mismatch_dir).expect("mismatch tools");
+    write_test_executable(
+        &mismatch_dir.join("cargo-verus"),
+        &format!("different-cargo-verus {word}"),
+    )
+    .expect("mismatch cargo-verus");
+    let mismatch_search = env::join_paths(
+        [mismatch_dir, tools]
+            .into_iter()
+            .chain(env::split_paths(&path)),
+    )
+    .expect("mismatch PATH");
+    run_verifier_child(&root, &fake_home, &solver, &mismatch_search, true);
     ambient_probe(&base, &root, word);
 }
 
@@ -702,6 +850,13 @@ fn inventory_controls(base: &Path, name: &str) {
 
 /// Run the isolated child checks for `nominal::qualify` and `enforced`.
 fn qualify_child(root: &Path, name: &str, mode: &str) {
+    use std::env;
+    if mode == "valid-evidence" && env::var_os("RTI_PARENT_EVIDENCE").is_none() {
+        let id = capture(root).expect("capture parent receipt in isolated env");
+        let id_path = env::var_os("RTI_TEST_QUALIFY_RECEIPT_OUT").expect("receipt out");
+        fs::write(id_path, id.as_inner()).expect("write receipt id");
+        return;
+    }
     let checkout = Checkout::capture(root, &root.join("target"), &[]).expect("qualify checkout");
     let project = serde_json::json!({
         "workspace_root": root,
@@ -718,6 +873,32 @@ fn qualify_child(root: &Path, name: &str, mode: &str) {
             .expect("closed simple library qualifies without receipt")
             .expect("closed simple library emits qualification note");
         assert!(note.contains("qualified fresh names"), "{note}");
+    } else if mode == "valid-evidence" {
+        let expected_id = env::var("RTI_PARENT_EVIDENCE").expect("valid evidence env var set");
+        let note = super::qualify(&checkout, "HEAD", &names, &project)
+            .expect("valid RTI_PARENT_EVIDENCE receipt must qualify")
+            .expect("valid receipt emits qualification note");
+        assert!(
+            note.contains(&expected_id),
+            "expected receipt {expected_id} in note: {note}"
+        );
+    } else if mode == "invalid-encoding" {
+        let err = super::qualify(&checkout, "HEAD", &names, &project)
+            .expect_err("non-UTF-8 RTI_PARENT_EVIDENCE must fail");
+        assert!(
+            matches!(err, NominalError::InvalidEvidenceEncoding),
+            "{err:?}"
+        );
+    } else if mode == "override-rejected" {
+        let err = super::qualify(&checkout, "HEAD", &names, &project)
+            .expect_err("non-empty RUSTC override must fail");
+        assert!(
+            matches!(
+                err,
+                NominalError::CompilerOverrideUnsupported { key: "RUSTC" }
+            ),
+            "{err:?}"
+        );
     } else {
         let err = super::qualify(&checkout, "HEAD", &names, &project)
             .expect_err("configured cargo or env must require explicit parent evidence");
@@ -732,19 +913,66 @@ fn qualify_child(root: &Path, name: &str, mode: &str) {
     checkout.finish().expect("source intact");
 }
 
-/// Exercise `nominal::qualify`, `source_inventory`, and environment gates in `enforced`.
-pub(super) fn qualify_contract(name: &str) {
-    use std::env;
-    let control = "RTI_TEST_QUALIFY_ROOT";
-    if let Some(root) = env::var_os(control) {
-        let mode = env::var("RTI_TEST_QUALIFY_MODE").expect("qualify mode");
-        let target_name = env::var("RTI_TEST_QUALIFY_NAME").expect("qualify name");
-        qualify_child(Path::new(&root), &target_name, &mode);
-        return;
-    }
-    let temp = tempfile::tempdir().expect("qualify scratch");
+/// Exercise every simple-tree boundary condition in `source_inventory`.
+pub(super) fn qualify_inventory(name: &str) {
+    let temp = tempfile::tempdir().expect("qualify inventory scratch");
     let base = temp.path().canonicalize().expect("physical base");
     inventory_controls(&base, name);
+}
+
+/// Build an isolated child test command with scrubbed compiler environment variables.
+fn qualify_child_command(
+    root: &Path,
+    home: &Path,
+    name: &str,
+    mode: &str,
+    rustflags: Option<&str>,
+) -> Command {
+    use std::env;
+    let mut cmd = Command::new(env::current_exe().expect("test program"));
+    cmd.args([
+        "--exact",
+        "nominal::tests::qualify::qualifies_clean_closed_library_without_receipt",
+        "--nocapture",
+    ])
+    .env("RTI_TEST_QUALIFY_ROOT", root)
+    .env("RTI_TEST_QUALIFY_MODE", mode)
+    .env("RTI_TEST_QUALIFY_NAME", name)
+    .env("HOME", home)
+    .env("CARGO_HOME", "")
+    .env_remove("RTI_PARENT_EVIDENCE")
+    .env_remove("RUSTFLAGS")
+    .env_remove("CARGO_ENCODED_RUSTFLAGS")
+    .env_remove("RUSTC")
+    .env_remove("RUSTC_WRAPPER")
+    .env_remove("RUSTC_WORKSPACE_WRAPPER");
+    if env::var_os("RUSTUP_HOME").is_none()
+        && let Some(real_home) = env::var_os("HOME")
+    {
+        cmd.env("RUSTUP_HOME", PathBuf::from(real_home).join(".rustup"));
+    }
+    for (key, _) in env::vars_os() {
+        if let Some(text) = key.to_str()
+            && (text.starts_with("RUSTC")
+                || text.starts_with("CARGO_PROFILE_")
+                || text.starts_with("CARGO_UNSTABLE_")
+                || text.starts_with("CARGO_PATCH_")
+                || text.starts_with("CARGO_TARGET_")
+                || (text.starts_with("CARGO_BUILD_")
+                    && text != "CARGO_BUILD_BUILD_DIR"
+                    && text != "CARGO_BUILD_JOBS"))
+        {
+            cmd.env_remove(&key);
+        }
+    }
+    if let Some(flags) = rustflags {
+        cmd.env("RUSTFLAGS", flags);
+    }
+    cmd
+}
+
+/// Create a committed closed library fixture for `qualify_env_mode`.
+fn init_qualify_repo(base: &Path, with_cargo_config: bool) -> (PathBuf, PathBuf) {
     let root = base.join("closed-lib");
     fs::create_dir_all(root.join("src")).expect("closed lib src");
     fs::write(
@@ -754,6 +982,14 @@ pub(super) fn qualify_contract(name: &str) {
     .expect("closed manifest");
     fs::write(root.join(".gitignore"), "/target/\n").expect("gitignore");
     fs::write(root.join("src/lib.rs"), "pub fn existing() -> u8 { 1 }\n").expect("closed lib");
+    assert!(
+        Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(&root)
+            .status()
+            .expect("cargo lockfile")
+            .success()
+    );
     git(&root, &["init", "-q"]).expect("init closed lib");
     git(&root, &["add", "."]).expect("stage closed lib");
     git(
@@ -763,6 +999,8 @@ pub(super) fn qualify_contract(name: &str) {
             "user.name=RTI",
             "-c",
             "user.email=rti@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
             "commit",
             "-q",
             "-m",
@@ -770,60 +1008,123 @@ pub(super) fn qualify_contract(name: &str) {
         ],
     )
     .expect("commit closed lib");
-    let clean_home = base.join("clean-home");
-    fs::create_dir_all(&clean_home).expect("clean home");
-    let config_home = base.join("config-home");
-    fs::create_dir_all(config_home.join(".cargo")).expect("config home");
-    fs::write(
-        config_home.join(".cargo/config.toml"),
-        "[net]\noffline = true\n",
-    )
-    .expect("config home cargo config");
-    for (mode, home, rustflags) in [
-        ("clean", &clean_home, None),
-        ("config", &config_home, None),
-        ("custom-env", &clean_home, Some("-C opt-level=1")),
-    ] {
-        let mut cmd = Command::new(env::current_exe().expect("test program"));
-        cmd.args([
-            "--exact",
-            "nominal::tests::qualify::enforces_closed_inventory_and_environment_gates",
-            "--nocapture",
-        ])
-        .env(control, &root)
-        .env("RTI_TEST_QUALIFY_MODE", mode)
-        .env("RTI_TEST_QUALIFY_NAME", name)
-        .env("HOME", home)
-        .env("CARGO_HOME", "")
-        .env_remove("RTI_PARENT_EVIDENCE")
-        .env_remove("RUSTFLAGS")
-        .env_remove("CARGO_ENCODED_RUSTFLAGS")
-        .env_remove("RUSTC")
-        .env_remove("RUSTC_WRAPPER")
-        .env_remove("RUSTC_WORKSPACE_WRAPPER");
-        for (key, _) in env::vars_os() {
-            if let Some(text) = key.to_str()
-                && (text.starts_with("RUSTC")
-                    || text.starts_with("CARGO_PROFILE_")
-                    || text.starts_with("CARGO_UNSTABLE_")
-                    || text.starts_with("CARGO_PATCH_")
-                    || text.starts_with("CARGO_TARGET_")
-                    || (text.starts_with("CARGO_BUILD_")
-                        && text != "CARGO_BUILD_BUILD_DIR"
-                        && text != "CARGO_BUILD_JOBS"))
-            {
-                cmd.env_remove(&key);
-            }
-        }
-        if let Some(flags) = rustflags {
-            cmd.env("RUSTFLAGS", flags);
-        }
-        let out = cmd.output().expect("run qualify child");
+    let home = base.join("home");
+    fs::create_dir_all(&home).expect("home");
+    if with_cargo_config {
+        fs::create_dir_all(home.join(".cargo")).expect("cargo home");
+        fs::write(home.join(".cargo/config.toml"), "[net]\noffline = true\n")
+            .expect("home cargo config");
+    }
+    (root, home)
+}
+
+/// Run one isolated environment-gate scenario for `nominal::qualify` and `enforced`.
+fn qualify_env_mode(
+    name: &str,
+    mode: &str,
+    with_cargo_config: bool,
+    rustflags: Option<&str>,
+    evidence: Option<OsString>,
+) {
+    use std::env;
+    let control = "RTI_TEST_QUALIFY_ROOT";
+    if let Some(root) = env::var_os(control) {
+        let child_mode = env::var("RTI_TEST_QUALIFY_MODE").expect("qualify mode");
+        let target_name = env::var("RTI_TEST_QUALIFY_NAME").expect("qualify name");
+        qualify_child(Path::new(&root), &target_name, &child_mode);
+        return;
+    }
+    let temp = tempfile::tempdir().expect("qualify scratch");
+    let base = temp.path().canonicalize().expect("physical base");
+    let (root, home) = init_qualify_repo(&base, with_cargo_config);
+    let mut cmd = qualify_child_command(&root, &home, name, mode, rustflags);
+    if let Some(value) = evidence {
+        cmd.env("RTI_PARENT_EVIDENCE", value);
+    }
+    let out = cmd.output().expect("run qualify child");
+    assert!(
+        out.status.success(),
+        "qualify mode {mode} failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if mode == "custom-env" {
+        let mut empty_rustc = qualify_child_command(&root, &home, name, "custom-env", None);
+        empty_rustc.env("RUSTC", "");
+        let empty_out = empty_rustc.output().expect("run empty RUSTC qualify child");
         assert!(
-            out.status.success(),
-            "qualify mode {mode} failed:\n{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
+            empty_out.status.success(),
+            "qualify empty RUSTC failed:\n{}\n{}",
+            String::from_utf8_lossy(&empty_out.stdout),
+            String::from_utf8_lossy(&empty_out.stderr)
+        );
+        let mut override_rustc =
+            qualify_child_command(&root, &home, name, "override-rejected", None);
+        override_rustc.env("RUSTC", "/bin/false");
+        let override_out = override_rustc
+            .output()
+            .expect("run non-empty RUSTC qualify child");
+        assert!(
+            override_out.status.success(),
+            "qualify override-rejected failed:\n{}\n{}",
+            String::from_utf8_lossy(&override_out.stdout),
+            String::from_utf8_lossy(&override_out.stderr)
         );
     }
+}
+
+/// Qualify a clean closed library with no Cargo config or custom compiler environment.
+pub(super) fn qualify_clean_environment(name: &str) {
+    qualify_env_mode(name, "clean", false, None, None);
+}
+
+/// Require explicit parent evidence when a home `.cargo/config.toml` file is present.
+pub(super) fn qualify_cargo_config_gate(name: &str) {
+    qualify_env_mode(name, "config", true, None, None);
+}
+
+/// Require explicit parent evidence when a custom compiler flag environment variable is set.
+pub(super) fn qualify_custom_env_gate(name: &str) {
+    qualify_env_mode(name, "custom-env", false, Some("-C opt-level=1"), None);
+}
+
+/// Accept a real captured parent receipt supplied through `RTI_PARENT_EVIDENCE`.
+pub(super) fn qualify_with_parent_evidence_receipt(name: &str) {
+    let temp = tempfile::tempdir().expect("qualify evidence scratch");
+    let base = temp.path().canonicalize().expect("physical base");
+    let (root, home) = init_qualify_repo(&base, true);
+    let receipt_out = base.join("receipt-id");
+    let mut capture_cmd = qualify_child_command(&root, &home, name, "valid-evidence", None);
+    capture_cmd.env("RTI_TEST_QUALIFY_RECEIPT_OUT", &receipt_out);
+    let cap = capture_cmd.output().expect("capture qualify receipt");
+    assert!(
+        cap.status.success(),
+        "qualify capture failed:\n{}\n{}",
+        String::from_utf8_lossy(&cap.stdout),
+        String::from_utf8_lossy(&cap.stderr)
+    );
+    let receipt_id = fs::read_to_string(&receipt_out).expect("read captured receipt id");
+    let mut verify_cmd = qualify_child_command(&root, &home, name, "valid-evidence", None);
+    verify_cmd
+        .env("RTI_TEST_QUALIFY_RECEIPT_OUT", &receipt_out)
+        .env("RTI_PARENT_EVIDENCE", receipt_id.trim());
+    let out = verify_cmd.output().expect("run qualify with valid receipt");
+    assert!(
+        out.status.success(),
+        "qualify valid-evidence failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Reject a non-UTF-8 `RTI_PARENT_EVIDENCE` value with `InvalidEvidenceEncoding`.
+pub(super) fn qualify_with_invalid_evidence_encoding(name: &str) {
+    use std::os::unix::ffi::OsStringExt as _;
+    qualify_env_mode(
+        name,
+        "invalid-encoding",
+        true,
+        None,
+        Some(OsString::from_vec(vec![0xff])),
+    );
 }

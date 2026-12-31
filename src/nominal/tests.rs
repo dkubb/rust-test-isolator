@@ -5,25 +5,47 @@
 )]
 mod capture {
     #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "structured receipt fixture JSON must round-trip cleanly"
+    )]
     fn accepts_only_full_lowercase_tree_ids() {
-        use super::super::Receipt;
-        use serde_json::{from_value, json, to_value};
+        use super::super::{Receipt, ReceiptFormatVersion};
+        use serde_json::{from_value, json, to_value, to_vec};
 
         let valid_blob = "b".repeat(40);
+        let sample_config = json!({
+            "cargo_configs": {},
+            "custom_env": false,
+            "rustc_version": "rustc 1.100.1",
+            "tool_blobs": {
+                "cargo": valid_blob,
+                "cargo_launcher": valid_blob,
+                "producer": valid_blob,
+                "rustc": valid_blob,
+                "rustc_launcher": valid_blob,
+            },
+            "verus": null,
+        });
         let read = |tree, project: &str| {
             from_value::<Receipt>(json!({
+                "format_version": "v2",
                 "tree": tree,
-                "configuration": {},
+                "configuration": sample_config,
                 "project": project,
                 "expansions": {},
             }))
         };
         for width in [40, 64] {
             let tree = "a".repeat(width);
-            assert!(
-                read(tree.clone(), &valid_blob)
-                    .and_then(to_value)
-                    .is_ok_and(|encoded| encoded.get("tree") == Some(&json!(tree)))
+            let parsed = read(tree.clone(), &valid_blob).expect("valid v2 receipt");
+            assert_eq!(parsed.format_version, ReceiptFormatVersion::V2);
+            let bytes_first = to_vec(&parsed).expect("deterministic bytes 1");
+            let bytes_second = to_vec(&parsed).expect("deterministic bytes 2");
+            assert_eq!(bytes_first, bytes_second);
+            assert_eq!(
+                to_value(&parsed).expect("encode receipt").get("tree"),
+                Some(&json!(tree))
             );
         }
         for invalid in [
@@ -32,8 +54,154 @@ mod capture {
             "g".repeat(64),
             "a".repeat(39),
         ] {
-            assert!(read(invalid.clone(), &valid_blob).is_err());
-            assert!(read("a".repeat(40), &invalid).is_err());
+            let _tree_err = read(invalid.clone(), &valid_blob).expect_err("invalid tree ID");
+            let _project_err = read("a".repeat(40), &invalid).expect_err("invalid project blob ID");
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "structured configuration fixtures must satisfy domain constructors"
+    )]
+    fn rejects_legacy_and_malformed_structured_receipts() {
+        use super::super::{Receipt, VerusLibName};
+        use serde_json::{from_value, json};
+
+        let valid_blob = "b".repeat(40);
+        let verus_wire = json!({
+            "cargo_verus": valid_blob,
+            "libs": {"libverus_builtin.rlib": valid_blob},
+            "libvstd": valid_blob,
+            "rust_verify": valid_blob,
+            "solver": valid_blob,
+            "version_json": valid_blob,
+            "verus": valid_blob,
+            "vstd_vir": valid_blob,
+        });
+        let tools_wire = |cargo: &str| {
+            json!({
+                "cargo": cargo,
+                "cargo_launcher": valid_blob,
+                "producer": valid_blob,
+                "rustc": valid_blob,
+                "rustc_launcher": valid_blob,
+            })
+        };
+        for bad_receipt in [
+            json!({"tree": "a".repeat(40), "configuration": {}, "project": valid_blob, "expansions": {}}),
+            json!({
+                "format_version": "v1",
+                "tree": "a".repeat(40),
+                "configuration": {"cargo_configs": {}, "custom_env": false, "rustc_version": "rustc 1.100.1", "tool_blobs": tools_wire(&valid_blob), "verus": null},
+                "project": valid_blob,
+                "expansions": {},
+            }),
+            json!({
+                "format_version": "v2",
+                "tree": "a".repeat(40),
+                "configuration": {"cargo_configs": {"   ": valid_blob}, "custom_env": false, "rustc_version": "rustc 1.100.1", "tool_blobs": tools_wire(&valid_blob), "verus": null},
+                "project": valid_blob,
+                "expansions": {},
+            }),
+            json!({
+                "format_version": "v2",
+                "tree": "a".repeat(40),
+                "configuration": {"cargo_configs": {}, "custom_env": false, "rustc_version": "   ", "tool_blobs": tools_wire(&valid_blob), "verus": null},
+                "project": valid_blob,
+                "expansions": {},
+            }),
+            json!({
+                "format_version": "v2",
+                "tree": "a".repeat(40),
+                "configuration": {"cargo_configs": {}, "custom_env": false, "rustc_version": "rustc 1.100.1", "tool_blobs": tools_wire("not-a-blob"), "verus": null},
+                "project": valid_blob,
+                "expansions": {},
+            }),
+            json!({
+                "format_version": "v2",
+                "tree": "a".repeat(40),
+                "configuration": {"cargo_configs": {}, "custom_env": false, "rustc_version": "rustc 1.100.1", "tool_blobs": tools_wire(&valid_blob), "verus": null},
+                "project": valid_blob,
+                "expansions": {"library": valid_blob, "tests": valid_blob, "unexpected_phase": valid_blob},
+            }),
+        ] {
+            let _err = from_value::<Receipt>(bad_receipt).expect_err("malformed receipt");
+        }
+        let _verified = from_value::<Receipt>(json!({
+            "format_version": "v2",
+            "tree": "a".repeat(40),
+            "configuration": {"cargo_configs": {}, "custom_env": false, "rustc_version": "rustc 1.100.1", "tool_blobs": tools_wire(&valid_blob), "verus": verus_wire},
+            "project": valid_blob,
+            "expansions": {},
+        }))
+        .expect("valid verified v2 receipt");
+        for bad_lib in [
+            "",
+            "libverus_",
+            "other.rlib",
+            "libverus_a/b",
+            "libverus_a\\b",
+            "libverus_a\0b",
+        ] {
+            let _err = VerusLibName::try_new(bad_lib.to_owned()).expect_err("invalid verus lib");
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "structured configuration fixtures must satisfy domain constructors"
+    )]
+    fn enforces_closed_source_gate_and_expansion_completeness() {
+        use super::super::{BTreeMap, CompilerConfiguration, ToolBlobs, VerusConfiguration};
+        use crate::NonBlankText;
+        use crate::checkout::GitBlobId;
+
+        let blob = GitBlobId::try_new("b".repeat(40)).expect("valid blob");
+        let base_tools = ToolBlobs {
+            cargo: blob.clone(),
+            cargo_launcher: blob.clone(),
+            producer: blob.clone(),
+            rustc: blob.clone(),
+            rustc_launcher: blob.clone(),
+        };
+        let verus_cfg = VerusConfiguration {
+            cargo_verus: blob.clone(),
+            libs: BTreeMap::new(),
+            libvstd: blob.clone(),
+            rust_verify: blob.clone(),
+            solver: blob.clone(),
+            version_json: blob.clone(),
+            verus: blob.clone(),
+            vstd_vir: blob.clone(),
+        };
+        for has_cargo in [false, true] {
+            for custom_env in [false, true] {
+                for has_verus in [false, true] {
+                    let mut cargo_configs = BTreeMap::new();
+                    if has_cargo {
+                        cargo_configs.insert(
+                            NonBlankText::try_new(".cargo/config.toml".to_owned()).expect("path"),
+                            blob.clone(),
+                        );
+                    }
+                    let cfg = CompilerConfiguration {
+                        cargo_configs,
+                        custom_env,
+                        rustc_version: NonBlankText::try_new("rustc 1.100.1".to_owned())
+                            .expect("version"),
+                        tool_blobs: base_tools.clone(),
+                        verus: has_verus.then(|| verus_cfg.clone()),
+                    };
+                    assert_eq!(
+                        cfg.allows_closed_source_qualification(),
+                        !has_cargo && !custom_env && !has_verus
+                    );
+                    assert_eq!(cfg.matches_verification_mode(false), !has_verus);
+                    assert_eq!(cfg.matches_verification_mode(true), has_verus);
+                }
+            }
         }
     }
 
@@ -166,8 +334,29 @@ mod expand_verus {
 
 mod qualify {
     #[test]
-    fn enforces_closed_inventory_and_environment_gates() {
-        super::super::test_support::qualify_contract("FreshType");
+    fn enforces_closed_source_inventory() {
+        super::super::test_support::qualify_inventory("FreshType");
+    }
+
+    #[test]
+    fn qualifies_clean_closed_library_without_receipt() {
+        super::super::test_support::qualify_clean_environment("FreshType");
+    }
+
+    #[test]
+    fn requires_parent_evidence_with_cargo_config() {
+        super::super::test_support::qualify_cargo_config_gate("FreshType");
+    }
+
+    #[test]
+    fn requires_parent_evidence_with_custom_env() {
+        super::super::test_support::qualify_custom_env_gate("FreshType");
+    }
+
+    #[test]
+    fn accepts_valid_parent_evidence_env_and_rejects_invalid_encoding() {
+        super::super::test_support::qualify_with_parent_evidence_receipt("FreshType");
+        super::super::test_support::qualify_with_invalid_evidence_encoding("FreshType");
     }
 }
 
@@ -266,6 +455,34 @@ mod cargo_field {
                     ];
                     for (field, expected) in cases {
                         assert_eq!(field.to_string(), expected);
+                    }
+                }
+            }
+        }
+    }
+}
+
+mod valid_verus_lib_name {
+    mod predicate {
+        mod check {
+            mod str {
+                use crate::nominal::{BadVerusLibName, ValidVerusLibName};
+                use verin::Predicate as _;
+
+                #[test]
+                fn accepts_flat_libverus_names_and_rejects_empty_other_or_separator_names() {
+                    for valid in ["libverus_a", "libverus_builtin.rlib", "libverus_state.so"] {
+                        assert_eq!(ValidVerusLibName::check(valid), Ok(()));
+                    }
+                    for invalid in [
+                        "",
+                        "libverus_",
+                        "other.rlib",
+                        "libverus_a/b",
+                        "libverus_a\\b",
+                        "libverus_a\0b",
+                    ] {
+                        assert_eq!(ValidVerusLibName::check(invalid), Err(BadVerusLibName));
                     }
                 }
             }
