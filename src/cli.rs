@@ -603,6 +603,10 @@ mod test_support {
     use std::path::Path;
     use std::process::ExitCode;
 
+    struct FailAfterWriter {
+        remaining: usize,
+    }
+
     pub(super) struct Response {
         pub(super) capture_called: bool,
         pub(super) code: Result<ExitCode, CliError>,
@@ -611,6 +615,29 @@ mod test_support {
         pub(super) output: String,
         pub(super) parallel: Option<String>,
         pub(super) selections: Vec<Option<String>>,
+    }
+
+    #[expect(
+        clippy::missing_trait_methods,
+        reason = "default Write forwarding methods delegate to write and flush"
+    )]
+    impl io::Write for FailAfterWriter {
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let Some(next) = self.remaining.checked_sub(buf.len()) else {
+                let accepted = self.remaining;
+                if accepted == 0 {
+                    return Err(io::Error::other("write failed"));
+                }
+                self.remaining = 0;
+                return Ok(accepted);
+            };
+            self.remaining = next;
+            Ok(buf.len())
+        }
     }
 
     /// Preserve reproducible property failures in the checkout's declared regression file.
@@ -970,6 +997,58 @@ mod test_support {
             oracle,
         }
     }
+
+    /// Verify version flags, failing oracle callbacks, and every I/O write error propagation path in `invoke`.
+    pub(super) fn invoke_error_paths(reference: &str) {
+        let to_args = |slice: &[&str]| {
+            slice
+                .iter()
+                .map(|arg| (*arg).to_owned())
+                .collect::<Vec<_>>()
+        };
+        for version_flag in ["--version", "-V"] {
+            let reply = request(&[version_flag], &Value::Null);
+            assert_eq!(reply.code.expect("version"), ExitCode::SUCCESS);
+            assert_eq!(reply.output, format!("rti {}\n", env!("CARGO_PKG_VERSION")));
+        }
+
+        let mut sink = Vec::new();
+        let oracle_err = invoke(
+            &to_args(&["__oracle", reference, "baseline", "pkg"]),
+            &mut sink,
+            |_, _| sample("passed"),
+            |_, _| Err(CliError::Io(io::Error::other("oracle failed"))),
+            |_| Ok(ExitCode::SUCCESS),
+            || Ok("parent".to_owned()),
+        )
+        .expect_err("oracle callback error propagates");
+        assert!(matches!(oracle_err, CliError::Io(_)));
+
+        let report = sample("passed");
+        let json_len = serde_json::to_vec(&report)
+            .expect("serialize sample report")
+            .len();
+        for (args, budget) in [
+            (&["--capture-parent"][..], 0),
+            (&["--version"][..], 0),
+            (&["--help"][..], 0),
+            (&[reference][..], 0),
+            (&["--json", reference][..], 0),
+            (&["--json", reference][..], json_len),
+        ] {
+            let mut writer = FailAfterWriter { remaining: budget };
+            let err = invoke(
+                &to_args(args),
+                &mut writer,
+                |_, _| report.clone(),
+                |_, _| Ok(()),
+                |_| Ok(ExitCode::SUCCESS),
+                || Ok("parent".to_owned()),
+            )
+            .expect_err("writer failure propagates");
+            assert!(matches!(err, CliError::Io(_) | CliError::Json(_)));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -979,7 +1058,9 @@ mod tests {
         reason = "successful fixture requests must return their expected status and JSON"
     )]
     mod invoke {
-        use crate::cli::test_support::{explicit, parent_receipt, request, sample};
+        use crate::cli::test_support::{
+            explicit, invoke_error_paths, parent_receipt, request, sample,
+        };
         use serde_json::Value;
         use std::process::ExitCode;
 
@@ -1333,6 +1414,7 @@ mod tests {
                 let _why = invalid.code.expect_err("invalid arguments");
                 assert_eq!((invalid.selections, invalid.oracle), (Vec::new(), None));
             }
+            invoke_error_paths("HEAD");
         }
     }
 
@@ -1438,7 +1520,9 @@ mod proptests {
     )]
     mod invoke {
         use crate::cli::CliError;
-        use crate::cli::test_support::{cases, explicit, parent_receipt, request, sample};
+        use crate::cli::test_support::{
+            cases, explicit, invoke_error_paths, parent_receipt, request, sample,
+        };
         use crate::driver::ExecutionMode;
         use core::num::NonZeroUsize;
         use proptest::prelude::*;
@@ -1538,6 +1622,7 @@ mod proptests {
                     prop_assert!(invalid.code.is_err());
                     prop_assert_eq!((invalid.selections,invalid.oracle),(Vec::new(),None));
                 }
+                invoke_error_paths(&reference);
             }
 
             #[test]
