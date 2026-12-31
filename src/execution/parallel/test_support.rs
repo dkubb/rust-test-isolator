@@ -2154,3 +2154,44 @@ pub(super) fn compatibility_fallback_property(dir_name: &str, case: Compatibilit
     };
     assert_eq!(observed, expected);
 }
+
+#[test]
+#[ignore = "invoked in a subprocess by isolated-descendant grace forwarding tests"]
+fn assert_leader_forwards_sigterm_to_isolated_descendant() {
+    use crate::checkout::arm_interrupts;
+    use core::sync::atomic::Ordering;
+    use core::time::Duration;
+    use rustix::io::retry_on_intr;
+    use rustix::process::{Pid, Signal, kill_process_group};
+    use std::env;
+    use std::os::unix::process::CommandExt as _;
+    use std::path::PathBuf;
+    use std::thread;
+    use std::time::Instant;
+
+    let ready = PathBuf::from(env::var_os("RTI_TEST_READY_FILE").expect("ready env"));
+    let desc_file = PathBuf::from(env::var_os("RTI_TEST_DESC_PID_FILE").expect("desc env"));
+    let forwarded = PathBuf::from(env::var_os("RTI_TEST_FORWARDED_FILE").expect("forwarded env"));
+    let latched = arm_interrupts().expect("arm interrupts");
+    let mut desc = Command::new("/bin/sh")
+        .args(["-c", "sleep 30"])
+        .process_group(0)
+        .spawn()
+        .expect("spawn isolated descendant");
+    let tmp = desc_file.with_extension("tmp");
+    fs::write(&tmp, desc.id().to_string()).expect("write desc pid");
+    fs::rename(&tmp, &desc_file).expect("rename desc pid");
+    fs::write(&ready, b"ready").expect("write ready");
+    let started = Instant::now();
+    while !latched.load(Ordering::Acquire) && started.elapsed() < Duration::from_secs(10) {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let received = latched.load(Ordering::Acquire);
+    if received {
+        thread::sleep(Duration::from_millis(40));
+    }
+    let _killed = retry_on_intr(|| kill_process_group(Pid::from_child(&desc), Signal::KILL));
+    let _reaped = desc.wait();
+    assert!(received, "leader must receive SIGTERM before forwarding");
+    fs::write(&forwarded, b"forwarded").expect("write forwarded marker");
+}

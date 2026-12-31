@@ -16,7 +16,7 @@ use core::iter::repeat_with;
 use core::num::NonZeroUsize;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
-use rustix::io::retry_on_intr;
+use rustix::io::{Errno, retry_on_intr};
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -560,6 +560,15 @@ fn signal_group(pgid: u32, sig: Signal) {
     }
 }
 
+/// Return whether `err` represents `ECHILD`, meaning this process no longer owns the child PID.
+fn is_echild_error(err: &ExecutionError) -> bool {
+    matches!(
+        err,
+        ExecutionError::Io(io_err)
+            if io_err.raw_os_error() == Some(Errno::CHILD.raw_os_error())
+    )
+}
+
 /// Report whether `child` has exited without reaping it so its process group can be signaled safely.
 fn child_exited_without_reaping(child: &Child) -> Result<bool, ExecutionError> {
     let options = WaitIdOptions::EXITED
@@ -570,25 +579,52 @@ fn child_exited_without_reaping(child: &Child) -> Result<bool, ExecutionError> {
     Ok(info.is_some())
 }
 
-/// Stop and reap a worker process group without reaping the leader PID before signaling its group.
-fn stop_and_reap(child: &mut Child, grace: Duration) -> Result<ExitStatus, ExecutionError> {
+/// Stop and reap a worker process group using an injectable exit-poll predicate.
+///
+/// Non-`ECHILD` poll errors still send `SIGTERM` and preserve the grace window so an owned
+/// worker leader can forward cancellation to independently grouped descendants, and ownership
+/// is re-checked once more at grace expiration before escalating to `SIGKILL`.
+fn stop_and_reap_with_poll(
+    child: &mut Child,
+    grace: Duration,
+    mut poll: impl FnMut(&Child) -> Result<bool, ExecutionError>,
+) -> Result<ExitStatus, ExecutionError> {
     let pgid = child.id();
-    signal_group(pgid, Signal::TERM);
-    let started = Instant::now();
-    while grace.checked_sub(started.elapsed()).is_some() {
-        if child_exited_without_reaping(child)? {
+    match poll(child) {
+        Ok(true) => {
             signal_group(pgid, Signal::KILL);
             return Ok(child.wait()?);
         }
+        Err(err) if is_echild_error(&err) => return Err(err),
+        Ok(false) | Err(_) => {}
+    }
+    signal_group(pgid, Signal::TERM);
+    let started = Instant::now();
+    while grace.checked_sub(started.elapsed()).is_some() {
+        match poll(child) {
+            Ok(true) => break,
+            Err(err) if is_echild_error(&err) => return Err(err),
+            Ok(false) | Err(_) => {}
+        }
         thread::sleep(Duration::from_millis(25));
+    }
+    if let Err(err) = poll(child)
+        && is_echild_error(&err)
+    {
+        return Err(err);
     }
     signal_group(pgid, Signal::KILL);
     Ok(child.wait()?)
 }
 
+/// Stop and reap a worker process group without reaping the leader PID before signaling its group.
+fn stop_and_reap(child: &mut Child, grace: Duration) -> Result<ExitStatus, ExecutionError> {
+    stop_and_reap_with_poll(child, grace, child_exited_without_reaping)
+}
+
 /// RAII guard guaranteeing a spawned process-group child is killed and reaped on every exit path.
 struct WorkerChildGuard {
-    /// Active child process, cleared once reaped.
+    /// Active child process, cleared once reaped or disarmed on `ECHILD`.
     child: Option<Child>,
     /// Graceful `SIGTERM` window before escalating to `SIGKILL`.
     grace: Duration,
@@ -603,11 +639,26 @@ impl WorkerChildGuard {
         }
     }
 
-    /// Check whether the guarded child exited without reaping it.
-    fn exited_without_reaping(&self) -> Result<bool, ExecutionError> {
-        self.child
-            .as_ref()
-            .map_or(Ok(true), child_exited_without_reaping)
+    /// Check whether the guarded child exited without reaping it, disarming on `ECHILD`.
+    fn exited_without_reaping_with_poll(
+        &mut self,
+        mut poll: impl FnMut(&Child) -> Result<bool, ExecutionError>,
+    ) -> Result<bool, ExecutionError> {
+        let Some(child) = self.child.as_ref() else {
+            return Ok(true);
+        };
+        match poll(child) {
+            Err(err) if is_echild_error(&err) => {
+                let _disarmed = self.child.take();
+                Err(err)
+            }
+            other => other,
+        }
+    }
+
+    /// Check whether the guarded child exited without reaping it, disarming on `ECHILD`.
+    fn exited_without_reaping(&mut self) -> Result<bool, ExecutionError> {
+        self.exited_without_reaping_with_poll(child_exited_without_reaping)
     }
 
     /// Kill any surviving process-group members and reap an already-exited child.
@@ -2471,12 +2522,16 @@ mod tests {
                 reason = "spawning and probing a controlled sleep child must succeed"
             )]
 
-            use super::super::super::WorkerChildGuard;
+            use super::super::super::{ExecutionError, WorkerChildGuard, stop_and_reap_with_poll};
             use core::time::Duration;
             use rustix::io::Errno;
-            use rustix::process::{Pid, test_kill_process};
+            use rustix::process::{Pid, WaitOptions, test_kill_process, waitpid};
+            use std::fs;
+            use std::io;
             use std::os::unix::process::CommandExt as _;
             use std::process::Command;
+            use std::thread;
+            use std::time::Instant;
 
             #[test]
             fn stops_and_reaps_live_process_group_on_drop() {
@@ -2485,9 +2540,373 @@ mod tests {
                 let child = cmd.spawn().expect("spawn sleeper");
                 let pid = Pid::from_raw(i32::try_from(child.id()).expect("pid fits i32"))
                     .expect("positive pid");
-                let guard = WorkerChildGuard::new(child, Duration::from_millis(100));
+                let mut guard = WorkerChildGuard::new(child, Duration::from_millis(100));
+                assert!(
+                    !guard
+                        .exited_without_reaping()
+                        .expect("live child must report not exited")
+                );
                 drop(guard);
                 assert_eq!(test_kill_process(pid), Err(Errno::SRCH));
+
+                // Exiting child must eventually report exited_without_reaping() == Ok(true).
+                let mut fast = Command::new("/bin/sh");
+                fast.args(["-c", "exit 0"]).process_group(0);
+                let mut fast_guard = WorkerChildGuard::new(
+                    fast.spawn().expect("spawn fast"),
+                    Duration::from_millis(100),
+                );
+                let fast_wait = Instant::now();
+                let mut observed_exit = false;
+                while fast_wait.elapsed() < Duration::from_secs(4) {
+                    if fast_guard
+                        .exited_without_reaping()
+                        .expect("poll fast child")
+                    {
+                        observed_exit = true;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert!(
+                    observed_exit,
+                    "exited child must report exited_without_reaping"
+                );
+                drop(fast_guard);
+
+                // Child catching SIGTERM must get its grace window before SIGKILL.
+                let dir = tempfile::tempdir().expect("tempdir");
+                let ready = dir.path().join("ready");
+                let cleaned = dir.path().join("cleaned");
+                let mut graceful = Command::new("/bin/sh");
+                graceful
+                    .args([
+                        "-c",
+                        "trap 'sleep 0.08; printf cleaned > \"$2\"; exit 0' TERM; sleep 30 & : > \"$1\"; wait",
+                        "_",
+                    ])
+                    .arg(&ready)
+                    .arg(&cleaned)
+                    .process_group(0);
+                let graceful_child = graceful.spawn().expect("spawn graceful sleeper");
+                let graceful_pid =
+                    Pid::from_raw(i32::try_from(graceful_child.id()).expect("pid fits i32"))
+                        .expect("positive pid");
+                let graceful_guard =
+                    WorkerChildGuard::new(graceful_child, Duration::from_millis(600));
+                let wait_start = Instant::now();
+                while !ready.exists() && wait_start.elapsed() < Duration::from_secs(4) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert!(ready.exists(), "graceful child armed SIGTERM trap");
+                drop(graceful_guard);
+                assert_eq!(test_kill_process(graceful_pid), Err(Errno::SRCH));
+                assert_eq!(
+                    fs::read(&cleaned).expect("graceful cleanup marker written during grace"),
+                    b"cleaned"
+                );
+
+                // TERM-ignoring child must wait out the grace window then escalate to SIGKILL.
+                let ignore_ready = dir.path().join("ignore-ready");
+                let mut ignore_term = Command::new("/bin/sh");
+                ignore_term
+                    .args(["-c", "trap '' TERM; : > \"$1\"; sleep 30", "_"])
+                    .arg(&ignore_ready)
+                    .process_group(0);
+                let stub = ignore_term.spawn().expect("spawn TERM-ignoring sleeper");
+                let stub_pid = Pid::from_raw(i32::try_from(stub.id()).expect("pid fits i32"))
+                    .expect("positive pid");
+                let grace = Duration::from_millis(120);
+                let stub_guard = WorkerChildGuard::new(stub, grace);
+                let wait_ignore = Instant::now();
+                while !ignore_ready.exists() && wait_ignore.elapsed() < Duration::from_secs(4) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert!(ignore_ready.exists(), "TERM-ignoring child armed trap");
+                let drop_started = Instant::now();
+                drop(stub_guard);
+                assert!(
+                    drop_started.elapsed() >= grace,
+                    "TERM-ignoring child must wait out the grace window before SIGKILL",
+                );
+                assert_eq!(test_kill_process(stub_pid), Err(Errno::SRCH));
+            }
+
+            #[test]
+            fn escalates_to_sigkill_on_entry_and_mid_grace_poll_errors() {
+                use std::env;
+                use std::process::Stdio;
+
+                const LEADER_PROBE: &str = "execution::parallel::test_support::assert_leader_forwards_sigterm_to_isolated_descendant";
+
+                let dir = tempfile::tempdir().expect("tempdir");
+
+                // Entry and mid-grace non-ECHILD poll errors must preserve the grace window so
+                // an owned leader can forward SIGTERM to an independently grouped descendant.
+                for entry_err in [true, false] {
+                    let tag = if entry_err { "entry" } else { "mid" };
+                    let ready = dir.path().join(format!("{tag}-ready"));
+                    let desc_file = dir.path().join(format!("{tag}-desc.pid"));
+                    let forwarded = dir.path().join(format!("{tag}-forwarded"));
+                    let mut leader = Command::new(env::current_exe().expect("test binary"))
+                        .args(["--exact", LEADER_PROBE, "--ignored"])
+                        .env("RTI_TEST_READY_FILE", &ready)
+                        .env("RTI_TEST_DESC_PID_FILE", &desc_file)
+                        .env("RTI_TEST_FORWARDED_FILE", &forwarded)
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .process_group(0)
+                        .spawn()
+                        .expect("spawn leader probe");
+                    let wait = Instant::now();
+                    while (!ready.exists() || !desc_file.exists())
+                        && wait.elapsed() < Duration::from_secs(4)
+                    {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    assert!(ready.exists() && desc_file.exists());
+                    let mut first = true;
+                    let status =
+                        stop_and_reap_with_poll(&mut leader, Duration::from_millis(450), |_| {
+                            if !entry_err && first {
+                                first = false;
+                                Ok(false)
+                            } else {
+                                Err(ExecutionError::Io(io::Error::other("poll failed")))
+                            }
+                        })
+                        .expect("non-ECHILD poll error must still reap");
+                    assert!(
+                        status.success(),
+                        "leader must exit cleanly after forwarding"
+                    );
+                    assert_eq!(fs::read(&forwarded).expect("forwarded"), b"forwarded");
+                    let desc_pid = Pid::from_raw(
+                        fs::read_to_string(&desc_file)
+                            .expect("desc pid")
+                            .trim()
+                            .parse::<i32>()
+                            .expect("valid desc pid"),
+                    )
+                    .expect("positive desc pid");
+                    assert_eq!(test_kill_process(desc_pid), Err(Errno::SRCH));
+                }
+
+                // TERM-ignoring child waits out the grace window on non-ECHILD poll error then SIGKILLs.
+                let ready = dir.path().join("poll-err-ready");
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args(["-c", "trap '' TERM; : > \"$1\"; sleep 30", "_"])
+                    .arg(&ready)
+                    .process_group(0);
+                let mut child = cmd.spawn().expect("spawn TERM-ignoring child");
+                let pid = Pid::from_raw(i32::try_from(child.id()).expect("pid fits i32"))
+                    .expect("positive pid");
+                let wait_start = Instant::now();
+                while !ready.exists() && wait_start.elapsed() < Duration::from_secs(4) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert!(ready.exists(), "poll-error child armed trap");
+                let grace = Duration::from_millis(120);
+                let started = Instant::now();
+                let _status = stop_and_reap_with_poll(&mut child, grace, |_| {
+                    Err(ExecutionError::Io(io::Error::other("poll failed")))
+                })
+                .expect("non-ECHILD poll error must escalate to SIGKILL after grace");
+                assert!(
+                    started.elapsed() >= grace,
+                    "non-ECHILD poll error must preserve grace window before SIGKILL",
+                );
+                assert_eq!(test_kill_process(pid), Err(Errno::SRCH));
+            }
+
+            #[test]
+            fn skips_signaling_on_entry_and_mid_grace_echild() {
+                const EXIT_OK: i32 = 0;
+
+                let dir = tempfile::tempdir().expect("tempdir");
+
+                // Entry ECHILD in stop_and_reap_with_poll sends NEITHER SIGTERM NOR SIGKILL.
+                let echild_ready = dir.path().join("echild-ready");
+                let echild_marker = dir.path().join("echild-term");
+                let mut echild_cmd = Command::new("/bin/sh");
+                echild_cmd
+                    .args([
+                        "-c",
+                        "trap 'printf term > \"$2\"; exit 9' TERM; : > \"$1\"; sleep 0.12",
+                        "_",
+                    ])
+                    .arg(&echild_ready)
+                    .arg(&echild_marker)
+                    .process_group(0);
+                let mut echild_child = echild_cmd.spawn().expect("spawn echild fixture");
+                let wait_echild = Instant::now();
+                while !echild_ready.exists() && wait_echild.elapsed() < Duration::from_secs(4) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert!(echild_ready.exists(), "echild fixture armed trap");
+                let err =
+                    stop_and_reap_with_poll(&mut echild_child, Duration::from_secs(5), |_| {
+                        Err(ExecutionError::Io(io::Error::from_raw_os_error(
+                            Errno::CHILD.raw_os_error(),
+                        )))
+                    })
+                    .expect_err("entry ECHILD must propagate without signaling");
+                assert!(matches!(
+                    &err,
+                    ExecutionError::Io(io_err)
+                        if io_err.raw_os_error() == Some(Errno::CHILD.raw_os_error())
+                ));
+                let status = echild_child
+                    .wait()
+                    .expect("reap un-signaled echild fixture");
+                assert_eq!(status.code(), Some(EXIT_OK));
+                assert!(
+                    !echild_marker.exists(),
+                    "entry ECHILD must not send SIGTERM"
+                );
+
+                // Mid-grace ECHILD sends SIGTERM then returns without sending SIGKILL.
+                let mid_ready = dir.path().join("mid-echild-ready");
+                let mid_marker = dir.path().join("mid-echild-term");
+                let mut mid_cmd = Command::new("/bin/sh");
+                mid_cmd
+                    .args([
+                        "-c",
+                        "trap 'sleep 0.05; printf term > \"$2\"; exit 0' TERM; sleep 30 & : > \"$1\"; wait",
+                        "_",
+                    ])
+                    .arg(&mid_ready)
+                    .arg(&mid_marker)
+                    .process_group(0);
+                let mut mid_child = mid_cmd.spawn().expect("spawn mid-grace echild fixture");
+                let wait_mid = Instant::now();
+                while !mid_ready.exists() && wait_mid.elapsed() < Duration::from_secs(4) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert!(mid_ready.exists(), "mid-grace echild fixture armed trap");
+                let mut first_mid = true;
+                let mid_started = Instant::now();
+                let mid_err =
+                    stop_and_reap_with_poll(&mut mid_child, Duration::from_secs(5), |_| {
+                        if first_mid {
+                            first_mid = false;
+                            Ok(false)
+                        } else {
+                            Err(ExecutionError::Io(io::Error::from_raw_os_error(
+                                Errno::CHILD.raw_os_error(),
+                            )))
+                        }
+                    })
+                    .expect_err("mid-grace ECHILD must propagate without SIGKILL");
+                assert!(
+                    mid_started.elapsed() < Duration::from_secs(2),
+                    "mid-grace ECHILD must return immediately instead of waiting out grace",
+                );
+                assert!(matches!(
+                    &mid_err,
+                    ExecutionError::Io(io_err)
+                        if io_err.raw_os_error() == Some(Errno::CHILD.raw_os_error())
+                ));
+                let mid_status = mid_child.wait().expect("reap mid-grace echild fixture");
+                assert_eq!(mid_status.code(), Some(EXIT_OK));
+                assert_eq!(
+                    fs::read(&mid_marker).expect("SIGTERM reached child"),
+                    b"term"
+                );
+            }
+
+            #[test]
+            fn skips_sigkill_on_grace_end_echild() {
+                const EXIT_OK: i32 = 0;
+
+                let dir = tempfile::tempdir().expect("tempdir");
+                let end_ready = dir.path().join("end-ready");
+                let mut end_cmd = Command::new("/bin/sh");
+                end_cmd
+                    .args(["-c", "trap '' TERM; : > \"$1\"; sleep 0.12", "_"])
+                    .arg(&end_ready)
+                    .process_group(0);
+                let mut end_child = end_cmd.spawn().expect("spawn grace-end echild fixture");
+                let wait_end = Instant::now();
+                while !end_ready.exists() && wait_end.elapsed() < Duration::from_secs(4) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert!(end_ready.exists());
+                let grace = Duration::from_millis(40);
+                let grace_started = Instant::now();
+                let end_err = stop_and_reap_with_poll(&mut end_child, grace, |_| {
+                    if grace_started.elapsed() < grace {
+                        Ok(false)
+                    } else {
+                        Err(ExecutionError::Io(io::Error::from_raw_os_error(
+                            Errno::CHILD.raw_os_error(),
+                        )))
+                    }
+                })
+                .expect_err("grace-end ECHILD must skip SIGKILL");
+                assert!(matches!(
+                    &end_err,
+                    ExecutionError::Io(io_err)
+                        if io_err.raw_os_error() == Some(Errno::CHILD.raw_os_error())
+                ));
+                let end_status = end_child.wait().expect("reap un-SIGKILLed child");
+                assert_eq!(end_status.code(), Some(EXIT_OK));
+            }
+
+            #[test]
+            fn disarms_worker_child_guard_on_echild() {
+                const EXIT_OK: i32 = 0;
+
+                let dir = tempfile::tempdir().expect("tempdir");
+                let guard_ready = dir.path().join("guard-ready");
+                let guard_marker = dir.path().join("guard-term");
+                let mut guard_cmd = Command::new("/bin/sh");
+                guard_cmd
+                    .args([
+                        "-c",
+                        "trap 'printf term > \"$2\"; exit 9' TERM; : > \"$1\"; sleep 0.12",
+                        "_",
+                    ])
+                    .arg(&guard_ready)
+                    .arg(&guard_marker)
+                    .process_group(0);
+                let guard_child = guard_cmd.spawn().expect("spawn guard echild fixture");
+                let guard_pid =
+                    Pid::from_raw(i32::try_from(guard_child.id()).expect("pid fits i32"))
+                        .expect("positive pid");
+                let mut guard = WorkerChildGuard::new(guard_child, Duration::from_millis(200));
+                let wait_guard = Instant::now();
+                while !guard_ready.exists() && wait_guard.elapsed() < Duration::from_secs(4) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert!(guard_ready.exists(), "guard echild fixture armed trap");
+                let guard_err = guard
+                    .exited_without_reaping_with_poll(|_| {
+                        Err(ExecutionError::Io(io::Error::from_raw_os_error(
+                            Errno::CHILD.raw_os_error(),
+                        )))
+                    })
+                    .expect_err("ECHILD must propagate from guard");
+                assert!(matches!(
+                    &guard_err,
+                    ExecutionError::Io(io_err)
+                        if io_err.raw_os_error() == Some(Errno::CHILD.raw_os_error())
+                ));
+                assert!(guard.child.is_none(), "ECHILD must disarm WorkerChildGuard");
+                assert!(
+                    guard
+                        .exited_without_reaping()
+                        .expect("disarmed guard reports exited"),
+                );
+                drop(guard);
+                let (_reaped_pid, wait_status) = waitpid(Some(guard_pid), WaitOptions::empty())
+                    .expect("reap disarmed test child")
+                    .expect("child exited cleanly");
+                assert_eq!(wait_status.exit_status(), Some(EXIT_OK));
+                assert!(
+                    !guard_marker.exists(),
+                    "disarmed Drop must not send SIGTERM"
+                );
             }
         }
     }
@@ -2831,30 +3250,337 @@ mod proptests {
                 reason = "spawning and probing generated sleep intervals must succeed"
             )]
 
-            use super::super::super::WorkerChildGuard;
+            use super::super::super::{ExecutionError, WorkerChildGuard, stop_and_reap_with_poll};
             use core::time::Duration;
             use proptest::prelude::*;
             use rustix::io::Errno;
-            use rustix::process::{Pid, test_kill_process};
+            use rustix::process::{Pid, WaitOptions, test_kill_process, waitpid};
+            use std::env;
+            use std::fs;
+            use std::io;
             use std::os::unix::process::CommandExt as _;
-            use std::process::Command;
+            use std::process::{Command, Stdio};
+            use std::thread;
+            use std::time::Instant;
 
-            const MIN_MS: u64 = 25;
-            const MAX_MS: u64 = 150;
+            const MIN_MS: u64 = 1_500;
+            const MAX_MS: u64 = 2_000;
+            const MIN_IGNORE_MS: u64 = 80;
+            const MAX_IGNORE_MS: u64 = 160;
 
             proptest! {
-                #![proptest_config(super::super::super::test_support::cases(4))]
+                #![proptest_config(super::super::super::test_support::cases(3))]
 
                 #[test]
-                fn reaps_child_across_generated_grace_windows(grace_ms in MIN_MS..=MAX_MS) {
+                fn reaps_child_across_generated_grace_windows(
+                    grace_ms in MIN_MS..=MAX_MS,
+                    ignore_ms in MIN_IGNORE_MS..=MAX_IGNORE_MS,
+                    token in "[a-z0-9]{2,8}",
+                ) {
+                    const EXIT_OK: i32 = 0;
+
+                    let dir = tempfile::tempdir().expect("tempdir");
+                    let ready = dir.path().join("ready");
+                    let cleaned = dir.path().join("cleaned");
                     let mut cmd = Command::new("/bin/sh");
-                    cmd.args(["-c", "sleep 30"]).process_group(0);
-                    let child = cmd.spawn().expect("spawn sleeper");
+                    cmd.args([
+                        "-c",
+                        "trap 'sleep 0.08; printf \"%s\" \"$3\" > \"$2\"; exit 0' TERM; sleep 30 & : > \"$1\"; wait",
+                        "_",
+                    ])
+                    .arg(&ready)
+                    .arg(&cleaned)
+                    .arg(&token)
+                    .process_group(0);
+                    let child = cmd.spawn().expect("spawn graceful sleeper");
                     let pid = Pid::from_raw(i32::try_from(child.id()).expect("pid fits i32"))
                         .expect("positive pid");
-                    let guard = WorkerChildGuard::new(child, Duration::from_millis(grace_ms));
+                    let mut guard = WorkerChildGuard::new(child, Duration::from_millis(grace_ms));
+                    let wait_start = Instant::now();
+                    while !ready.exists() && wait_start.elapsed() < Duration::from_secs(4) {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    prop_assert!(ready.exists());
+                    prop_assert!(!guard.exited_without_reaping().expect("live child not exited"));
                     drop(guard);
                     prop_assert_eq!(test_kill_process(pid), Err(Errno::SRCH));
+                    prop_assert_eq!(fs::read(&cleaned).ok(), Some(token.into_bytes()));
+
+                    let mut fast = Command::new("/bin/sh");
+                    fast.args(["-c", "exit 0"]).process_group(0);
+                    let mut fast_guard = WorkerChildGuard::new(
+                        fast.spawn().expect("spawn fast"),
+                        Duration::from_millis(100),
+                    );
+                    let fast_wait = Instant::now();
+                    let mut observed_exit = false;
+                    while fast_wait.elapsed() < Duration::from_secs(4) {
+                        if fast_guard.exited_without_reaping().expect("poll fast") {
+                            observed_exit = true;
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    drop(fast_guard);
+                    prop_assert!(observed_exit);
+
+                    // TERM-ignoring child waits out grace window then escalates to SIGKILL.
+                    let ignore_ready = dir.path().join("ignore-ready");
+                    let mut ignore_cmd = Command::new("/bin/sh");
+                    ignore_cmd
+                        .args(["-c", "trap '' TERM; : > \"$1\"; sleep 30", "_"])
+                        .arg(&ignore_ready)
+                        .process_group(0);
+                    let ignore_child = ignore_cmd.spawn().expect("spawn TERM-ignoring sleeper");
+                    let ignore_pid =
+                        Pid::from_raw(i32::try_from(ignore_child.id()).expect("pid fits i32"))
+                            .expect("positive pid");
+                    let ignore_grace = Duration::from_millis(ignore_ms);
+                    let ignore_guard = WorkerChildGuard::new(ignore_child, ignore_grace);
+                    let wait_ignore = Instant::now();
+                    while !ignore_ready.exists() && wait_ignore.elapsed() < Duration::from_secs(4) {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    prop_assert!(ignore_ready.exists());
+                    let ignore_drop_started = Instant::now();
+                    drop(ignore_guard);
+                    prop_assert!(ignore_drop_started.elapsed() >= ignore_grace);
+                    prop_assert_eq!(test_kill_process(ignore_pid), Err(Errno::SRCH));
+
+                    // Non-ECHILD poll error preserves grace for isolated descendant forwarding and
+                    // escalates to SIGKILL after grace expires.
+                    let poll_ready = dir.path().join("poll-ready");
+                    let mut poll_cmd = Command::new("/bin/sh");
+                    poll_cmd
+                        .args(["-c", "trap '' TERM; : > \"$1\"; sleep 30", "_"])
+                        .arg(&poll_ready)
+                        .process_group(0);
+                    let mut poll_child = poll_cmd.spawn().expect("spawn poll-error sleeper");
+                    let poll_pid =
+                        Pid::from_raw(i32::try_from(poll_child.id()).expect("pid fits i32"))
+                            .expect("positive pid");
+                    let wait_poll = Instant::now();
+                    while !poll_ready.exists() && wait_poll.elapsed() < Duration::from_secs(4) {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    let poll_grace = Duration::from_millis(ignore_ms);
+                    let poll_started = Instant::now();
+                    let _reaped = stop_and_reap_with_poll(
+                        &mut poll_child,
+                        poll_grace,
+                        |_| Err(ExecutionError::Io(io::Error::other("poll"))),
+                    )
+                    .expect("non-ECHILD poll error must reap after grace");
+                    prop_assert!(poll_ready.exists());
+                    prop_assert!(poll_started.elapsed() >= poll_grace);
+                    prop_assert_eq!(test_kill_process(poll_pid), Err(Errno::SRCH));
+
+                    // Isolated-descendant leader receives SIGTERM and cleans up during grace on poll error.
+                    let leader_ready = dir.path().join("leader-ready");
+                    let desc_file = dir.path().join("desc.pid");
+                    let forwarded = dir.path().join("forwarded");
+                    let mut leader = Command::new(env::current_exe().expect("test binary"))
+                        .args([
+                            "--exact",
+                            "execution::parallel::test_support::assert_leader_forwards_sigterm_to_isolated_descendant",
+                            "--ignored",
+                        ])
+                        .env("RTI_TEST_READY_FILE", &leader_ready)
+                        .env("RTI_TEST_DESC_PID_FILE", &desc_file)
+                        .env("RTI_TEST_FORWARDED_FILE", &forwarded)
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .process_group(0)
+                        .spawn()
+                        .expect("spawn leader probe");
+                    let wait_leader = Instant::now();
+                    while (!leader_ready.exists() || !desc_file.exists())
+                        && wait_leader.elapsed() < Duration::from_secs(4)
+                    {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    let leader_status = stop_and_reap_with_poll(
+                        &mut leader,
+                        Duration::from_millis(450),
+                        |_| Err(ExecutionError::Io(io::Error::other("entry-poll"))),
+                    )
+                    .expect("leader reap succeeds");
+                    prop_assert!(leader_status.success());
+                    prop_assert_eq!(fs::read(&forwarded).ok(), Some(b"forwarded".to_vec()));
+                    let desc_pid = Pid::from_raw(
+                        fs::read_to_string(&desc_file)
+                            .expect("desc pid")
+                            .trim()
+                            .parse::<i32>()
+                            .expect("valid desc pid"),
+                    )
+                    .expect("positive desc pid");
+                    prop_assert_eq!(test_kill_process(desc_pid), Err(Errno::SRCH));
+
+                    // Grace-end ECHILD skips SIGKILL right after grace expiration.
+                    let end_ready = dir.path().join("end-ready");
+                    let mut end_cmd = Command::new("/bin/sh");
+                    end_cmd
+                        .args(["-c", "trap '' TERM; : > \"$1\"; sleep 0.1", "_"])
+                        .arg(&end_ready)
+                        .process_group(0);
+                    let mut end_child = end_cmd.spawn().expect("spawn grace-end echild");
+                    let wait_end = Instant::now();
+                    while !end_ready.exists() && wait_end.elapsed() < Duration::from_secs(4) {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    let end_grace = Duration::from_millis(35);
+                    let end_started = Instant::now();
+                    let end_res = stop_and_reap_with_poll(&mut end_child, end_grace, |_| {
+                        if end_started.elapsed() < end_grace {
+                            Ok(false)
+                        } else {
+                            Err(ExecutionError::Io(io::Error::from_raw_os_error(
+                                Errno::CHILD.raw_os_error(),
+                            )))
+                        }
+                    });
+                    let end_status = end_child.wait().expect("reap grace-end child");
+                    let end_is_echild = matches!(
+                        &end_res,
+                        Err(ExecutionError::Io(io_err))
+                            if io_err.raw_os_error() == Some(Errno::CHILD.raw_os_error())
+                    );
+                    prop_assert!(end_is_echild);
+                    prop_assert_eq!(end_status.code(), Some(EXIT_OK));
+
+                    // Entry ECHILD sends neither SIGTERM nor SIGKILL.
+                    let echild_ready = dir.path().join("echild-ready");
+                    let echild_marker = dir.path().join("echild-term");
+                    let mut echild_cmd = Command::new("/bin/sh");
+                    echild_cmd
+                        .args([
+                            "-c",
+                            "trap 'printf term > \"$2\"; exit 9' TERM; : > \"$1\"; sleep 0.1",
+                            "_",
+                        ])
+                        .arg(&echild_ready)
+                        .arg(&echild_marker)
+                        .process_group(0);
+                    let mut echild_child = echild_cmd.spawn().expect("spawn echild sleeper");
+                    let wait_echild = Instant::now();
+                    while !echild_ready.exists() && wait_echild.elapsed() < Duration::from_secs(4) {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    let echild_res = stop_and_reap_with_poll(
+                        &mut echild_child,
+                        Duration::from_secs(5),
+                        |_| {
+                            Err(ExecutionError::Io(io::Error::from_raw_os_error(
+                                Errno::CHILD.raw_os_error(),
+                            )))
+                        },
+                    );
+                    let status = echild_child.wait().expect("reap echild test child");
+                    prop_assert!(echild_ready.exists());
+                    let is_echild = matches!(
+                        &echild_res,
+                        Err(ExecutionError::Io(io_err))
+                            if io_err.raw_os_error() == Some(Errno::CHILD.raw_os_error())
+                    );
+                    prop_assert!(is_echild);
+                    prop_assert_eq!(status.code(), Some(EXIT_OK));
+                    prop_assert!(!echild_marker.exists());
+
+                    // Mid-grace ECHILD sends SIGTERM then returns without SIGKILL.
+                    let mid_ready = dir.path().join("mid-echild-ready");
+                    let mid_marker = dir.path().join("mid-echild-term");
+                    let mut mid_cmd = Command::new("/bin/sh");
+                    mid_cmd
+                        .args([
+                            "-c",
+                            "trap 'sleep 0.05; printf term > \"$2\"; exit 0' TERM; sleep 30 & : > \"$1\"; wait",
+                            "_",
+                        ])
+                        .arg(&mid_ready)
+                        .arg(&mid_marker)
+                        .process_group(0);
+                    let mut mid_child = mid_cmd.spawn().expect("spawn mid-grace echild");
+                    let wait_mid = Instant::now();
+                    while !mid_ready.exists() && wait_mid.elapsed() < Duration::from_secs(4) {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    let mut first_mid_echild = true;
+                    let mid_started = Instant::now();
+                    let mid_res = stop_and_reap_with_poll(
+                        &mut mid_child,
+                        Duration::from_secs(5),
+                        |_| {
+                            if first_mid_echild {
+                                first_mid_echild = false;
+                                Ok(false)
+                            } else {
+                                Err(ExecutionError::Io(io::Error::from_raw_os_error(
+                                    Errno::CHILD.raw_os_error(),
+                                )))
+                            }
+                        },
+                    );
+                    prop_assert!(mid_started.elapsed() < Duration::from_secs(2));
+                    let mid_status = mid_child.wait().expect("reap mid-grace child");
+                    let mid_is_echild = matches!(
+                        &mid_res,
+                        Err(ExecutionError::Io(io_err))
+                            if io_err.raw_os_error() == Some(Errno::CHILD.raw_os_error())
+                    );
+                    prop_assert!(mid_is_echild);
+                    prop_assert_eq!(mid_status.code(), Some(EXIT_OK));
+                    prop_assert_eq!(fs::read(&mid_marker).ok(), Some(b"term".to_vec()));
+
+                    // Disarmed WorkerChildGuard drops without signaling after ECHILD.
+                    let disarmed_ready = dir.path().join("disarmed-ready");
+                    let disarmed_marker = dir.path().join("disarmed-term");
+                    let mut disarmed_cmd = Command::new("/bin/sh");
+                    disarmed_cmd
+                        .args([
+                            "-c",
+                            "trap 'printf term > \"$2\"; exit 9' TERM; : > \"$1\"; sleep 0.1",
+                            "_",
+                        ])
+                        .arg(&disarmed_ready)
+                        .arg(&disarmed_marker)
+                        .process_group(0);
+                    let disarmed_child = disarmed_cmd.spawn().expect("spawn disarmed sleeper");
+                    let disarmed_pid = Pid::from_raw(
+                        i32::try_from(disarmed_child.id()).expect("pid fits i32"),
+                    )
+                    .expect("positive pid");
+                    let mut disarmed_guard =
+                        WorkerChildGuard::new(disarmed_child, Duration::from_millis(200));
+                    let wait_disarmed = Instant::now();
+                    while !disarmed_ready.exists()
+                        && wait_disarmed.elapsed() < Duration::from_secs(4)
+                    {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    let guard_err = disarmed_guard.exited_without_reaping_with_poll(|_| {
+                        Err(ExecutionError::Io(io::Error::from_raw_os_error(
+                            Errno::CHILD.raw_os_error(),
+                        )))
+                    });
+                    let disarmed_exited = disarmed_guard
+                        .exited_without_reaping()
+                        .expect("disarmed guard reports exited");
+                    drop(disarmed_guard);
+                    prop_assert!(disarmed_exited);
+                    let (_reaped_pid, disarmed_status) =
+                        waitpid(Some(disarmed_pid), WaitOptions::empty())
+                            .expect("reap disarmed test child")
+                            .expect("child exited cleanly");
+                    prop_assert!(disarmed_ready.exists());
+                    let guard_is_echild = matches!(
+                        &guard_err,
+                        Err(ExecutionError::Io(io_err))
+                            if io_err.raw_os_error() == Some(Errno::CHILD.raw_os_error())
+                    );
+                    prop_assert!(guard_is_echild);
+                    prop_assert_eq!(disarmed_status.exit_status(), Some(EXIT_OK));
+                    prop_assert!(!disarmed_marker.exists());
                 }
             }
         }
