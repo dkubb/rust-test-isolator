@@ -1716,13 +1716,14 @@ struct WorkerShared<'ctx> {
     workspace_stems: &'ctx BTreeSet<String>,
 }
 
-/// Supervise one worker's `cargo-verus-mutants` subprocess until exit, cancellation, or error.
-fn supervise_worker(
+/// Supervise one worker's `cargo-verus-mutants` subprocess using an injectable exit-poll predicate.
+fn supervise_worker_with_poll(
     supervisor: &mut WorkerSupervisor<'_>,
     listener: &UnixListener,
     child: &mut WorkerChildGuard,
     global_cancel: &AtomicBool,
     local_cancel: &AtomicBool,
+    mut poll: impl FnMut(&Child) -> Result<bool, ExecutionError>,
 ) -> Result<ExitStatus, ExecutionError> {
     loop {
         if is_cancelled(global_cancel, local_cancel) {
@@ -1742,17 +1743,42 @@ fn supervise_worker(
                 return Err(ExecutionError::Io(err));
             }
         }
-        if child.exited_without_reaping()? {
-            while let Ok((stream, _)) = listener.accept() {
-                if let Err(err) = supervisor.serve(stream, global_cancel, local_cancel) {
-                    let _status = child.finish_exited();
-                    return Err(err);
+        match child.exited_without_reaping_with_poll(&mut poll) {
+            Ok(true) => {
+                while let Ok((stream, _)) = listener.accept() {
+                    if let Err(err) = supervisor.serve(stream, global_cancel, local_cancel) {
+                        let _status = child.finish_exited();
+                        return Err(err);
+                    }
                 }
+                return child.finish_exited();
             }
-            return child.finish_exited();
+            Ok(false) => {}
+            Err(err) => {
+                let _status = child.stop_and_reap();
+                return Err(err);
+            }
         }
         thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// Supervise one worker's `cargo-verus-mutants` subprocess until exit, cancellation, or error.
+fn supervise_worker(
+    supervisor: &mut WorkerSupervisor<'_>,
+    listener: &UnixListener,
+    child: &mut WorkerChildGuard,
+    global_cancel: &AtomicBool,
+    local_cancel: &AtomicBool,
+) -> Result<ExitStatus, ExecutionError> {
+    supervise_worker_with_poll(
+        supervisor,
+        listener,
+        child,
+        global_cancel,
+        local_cancel,
+        child_exited_without_reaping,
+    )
 }
 
 /// Copy a worker-local mutant failure log under `<campaign.output>/worker-logs/worker-N/`
@@ -3016,6 +3042,272 @@ mod tests {
         fn prevents_worker_clone_env_false_kills_lock_collisions_and_baked_manifest_paths() {
             super::super::test_support::real_cargo_soundness_regressions();
         }
+
+        #[test]
+        #[expect(
+            clippy::expect_used,
+            reason = "supervise_worker teardown fixture setup must succeed"
+        )]
+        fn stops_and_reaps_worker_before_returning_poll_error() {
+            use super::super::{
+                ExecutionError, GitTreeId, Journal, WorkerChildGuard, WorkerSupervisor,
+                supervise_worker_with_poll,
+            };
+            use core::sync::atomic::AtomicBool;
+            use core::time::Duration;
+            use rustix::io::Errno;
+            use rustix::process::{Pid, test_kill_process};
+            use std::io;
+            use std::os::unix::net::UnixListener;
+            use std::os::unix::process::CommandExt as _;
+            use std::process::Command;
+
+            let dir = tempfile::Builder::new()
+                .prefix("rti-sup-")
+                .tempdir_in("/tmp")
+                .expect("short tempdir for unix socket");
+            let listener = UnixListener::bind(dir.path().join("hook")).expect("bind socket");
+            listener.set_nonblocking(true).expect("nonblocking socket");
+            let tree = GitTreeId::try_new("0".repeat(40)).expect("tree id");
+            let journal = Journal::create(dir.path(), &tree).expect("journal");
+            let mut supervisor =
+                WorkerSupervisor::new(0, dir.path(), &[], &journal).expect("empty supervisor");
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "sleep 30"]).process_group(0);
+            let spawned = cmd.spawn().expect("spawn live worker");
+            let pid = Pid::from_raw(i32::try_from(spawned.id()).expect("pid fits i32"))
+                .expect("positive pid");
+            let mut guard = WorkerChildGuard::new(spawned, Duration::from_millis(100));
+            let global_cancel = AtomicBool::new(false);
+            let local_cancel = AtomicBool::new(false);
+            let err = supervise_worker_with_poll(
+                &mut supervisor,
+                &listener,
+                &mut guard,
+                &global_cancel,
+                &local_cancel,
+                |_| Err(ExecutionError::Io(io::Error::other("poll failed"))),
+            )
+            .expect_err("injected poll error must fail supervise_worker");
+            assert!(matches!(
+                &err,
+                ExecutionError::Io(io_err) if io_err.to_string() == "poll failed"
+            ));
+            // Worker must already be stopped and reaped BEFORE guard is dropped (so failure log copy cannot race it).
+            assert!(guard.child.is_none());
+            assert_eq!(test_kill_process(pid), Err(Errno::SRCH));
+        }
+
+        #[test]
+        #[expect(
+            clippy::expect_used,
+            reason = "supervise_worker lifecycle error fixture setup must succeed"
+        )]
+        fn tears_down_worker_on_cancel_active_serve_and_post_exit_serve_errors() {
+            use super::super::{
+                ExecutionError, GitTreeId, Journal, WorkerChildGuard, WorkerSupervisor,
+                supervise_worker_with_poll,
+            };
+            use core::sync::atomic::AtomicBool;
+            use core::time::Duration;
+            use rustix::io::Errno;
+            use rustix::process::{Pid, test_kill_process};
+            use std::io::Write as _;
+            use std::net::Shutdown;
+            use std::os::unix::net::{UnixListener, UnixStream};
+            use std::os::unix::process::CommandExt as _;
+            use std::process::Command;
+
+            let dir = tempfile::Builder::new()
+                .prefix("rti-sup-")
+                .tempdir_in("/tmp")
+                .expect("short tempdir for unix socket");
+            let sock_path = dir.path().join("hook");
+            let listener = UnixListener::bind(&sock_path).expect("bind socket");
+            listener.set_nonblocking(true).expect("nonblocking socket");
+            let tree = GitTreeId::try_new("0".repeat(40)).expect("tree id");
+            let journal = Journal::create(dir.path(), &tree).expect("journal");
+            let mut supervisor =
+                WorkerSupervisor::new(0, dir.path(), &[], &journal).expect("empty supervisor");
+
+            // 1. Cancellation stops and reaps worker immediately.
+            let mut cancel_cmd = Command::new("/bin/sh");
+            cancel_cmd.args(["-c", "sleep 30"]).process_group(0);
+            let cancel_child = cancel_cmd.spawn().expect("spawn cancel worker");
+            let cancel_pid = Pid::from_raw(i32::try_from(cancel_child.id()).expect("pid"))
+                .expect("positive pid");
+            let mut cancel_guard = WorkerChildGuard::new(cancel_child, Duration::from_millis(80));
+            let cancel_err = supervise_worker_with_poll(
+                &mut supervisor,
+                &listener,
+                &mut cancel_guard,
+                &AtomicBool::new(false),
+                &AtomicBool::new(true),
+                |_| Ok(false),
+            )
+            .expect_err("cancellation must fail");
+            assert!(matches!(cancel_err, ExecutionError::ParallelCancelled));
+            assert!(cancel_guard.child.is_none());
+            assert_eq!(test_kill_process(cancel_pid), Err(Errno::SRCH));
+
+            // 2. Active-loop malformed lifecycle request stops and reaps worker before returning error.
+            let mut active_stream = UnixStream::connect(&sock_path).expect("connect active");
+            active_stream
+                .write_all(b"not-json")
+                .expect("write malformed");
+            active_stream
+                .shutdown(Shutdown::Write)
+                .expect("shutdown write");
+            let mut active_cmd = Command::new("/bin/sh");
+            active_cmd.args(["-c", "sleep 30"]).process_group(0);
+            let active_child = active_cmd.spawn().expect("spawn active worker");
+            let active_pid = Pid::from_raw(i32::try_from(active_child.id()).expect("pid"))
+                .expect("positive pid");
+            let mut active_guard = WorkerChildGuard::new(active_child, Duration::from_millis(80));
+            let active_err = supervise_worker_with_poll(
+                &mut supervisor,
+                &listener,
+                &mut active_guard,
+                &AtomicBool::new(false),
+                &AtomicBool::new(false),
+                |_| Ok(false),
+            )
+            .expect_err("active serve error must fail");
+            assert!(matches!(active_err, ExecutionError::Json(_)));
+            assert!(active_guard.child.is_none());
+            assert_eq!(test_kill_process(active_pid), Err(Errno::SRCH));
+
+            // 3. Post-exit queued malformed lifecycle request finishes reaping worker before returning error.
+            let mut post_cmd = Command::new("/bin/sh");
+            post_cmd.args(["-c", "sleep 30"]).process_group(0);
+            let post_child = post_cmd.spawn().expect("spawn post-exit worker");
+            let post_pid =
+                Pid::from_raw(i32::try_from(post_child.id()).expect("pid")).expect("positive pid");
+            let mut post_guard = WorkerChildGuard::new(post_child, Duration::from_millis(80));
+            let mut held_post_stream = None;
+            let post_err = supervise_worker_with_poll(
+                &mut supervisor,
+                &listener,
+                &mut post_guard,
+                &AtomicBool::new(false),
+                &AtomicBool::new(false),
+                |_| {
+                    let mut post_stream = UnixStream::connect(&sock_path).expect("connect post");
+                    post_stream
+                        .write_all(b"not-json")
+                        .expect("write post malformed");
+                    post_stream
+                        .shutdown(Shutdown::Write)
+                        .expect("shutdown post write");
+                    held_post_stream = Some(post_stream);
+                    Ok(true)
+                },
+            )
+            .expect_err("post-exit serve error must fail");
+            drop(held_post_stream);
+            assert!(matches!(post_err, ExecutionError::Json(_)));
+            assert!(post_guard.child.is_none());
+            assert_eq!(test_kill_process(post_pid), Err(Errno::SRCH));
+        }
+
+        #[test]
+        #[expect(
+            clippy::expect_used,
+            reason = "post-exit valid lifecycle fixture setup must succeed"
+        )]
+        fn drains_valid_post_exit_lifecycle_message_before_reaping() {
+            use super::super::{
+                Challenge, GitTreeId, Journal, WorkerChildGuard, WorkerSupervisor,
+                supervise_worker_with_poll,
+            };
+            use crate::checkout::LifecyclePhase;
+            use crate::mutation::{Candidate, MutantId, MutationCampaign};
+            use crate::selection::TestPrefix;
+            use crate::workspace::{PackageName, SourcePath, TargetKind, TargetName};
+            use crate::{EditSpan, SourceSubstitution};
+            use core::sync::atomic::AtomicBool;
+            use core::time::Duration;
+            use rustix::io::Errno;
+            use rustix::process::{Pid, test_kill_process};
+            use std::fs;
+            use std::io::{Read as _, Write as _};
+            use std::net::Shutdown;
+            use std::os::unix::net::{UnixListener, UnixStream};
+            use std::os::unix::process::CommandExt as _;
+            use std::process::Command;
+            use std::sync::Arc;
+
+            let dir = tempfile::Builder::new()
+                .prefix("rti-post-")
+                .tempdir_in("/tmp")
+                .expect("short tempdir for unix socket");
+            let sock_path = dir.path().join("hook");
+            let listener = UnixListener::bind(&sock_path).expect("bind socket");
+            listener.set_nonblocking(true).expect("nonblocking socket");
+            fs::write(dir.path().join("a.rs"), b"pub fn f() -> u8 { 1 }\n").expect("write a.rs");
+            let id = MutantId::try_new(String::from("m1")).expect("mutant id");
+            let challenge = Challenge {
+                candidate: Candidate {
+                    id: id.clone(),
+                    campaign: MutationCampaign::Rust,
+                    package: PackageName::try_new(String::from("demo")).expect("pkg"),
+                    file: SourcePath::try_new(String::from("a.rs")).expect("path"),
+                    function: Some(String::from("f")),
+                    substitution: Arc::new(
+                        SourceSubstitution::try_new(
+                            EditSpan::try_new(19, 20).expect("span"),
+                            String::from("1"),
+                            String::from("2"),
+                        )
+                        .expect("substitution"),
+                    ),
+                },
+                external_property: None,
+                external_unit: None,
+                target_kind: TargetKind::Lib,
+                target_name: TargetName::try_new(String::from("demo")).expect("target"),
+                unit_prefixes: vec![TestPrefix::try_new(String::from("tests::f::")).expect("u")],
+                property_prefixes: vec![
+                    TestPrefix::try_new(String::from("proptests::f::")).expect("p"),
+                ],
+                verus_verified: false,
+            };
+            let tree = GitTreeId::try_new("0".repeat(40)).expect("tree id");
+            let journal = Journal::create(dir.path(), &tree).expect("journal");
+            let mut supervisor =
+                WorkerSupervisor::new(0, dir.path(), &[challenge], &journal).expect("supervisor");
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "exit 0"]).process_group(0);
+            let child = cmd.spawn().expect("spawn worker");
+            let pid = Pid::from_raw(i32::try_from(child.id()).expect("pid")).expect("positive pid");
+            let mut guard = WorkerChildGuard::new(child, Duration::from_millis(80));
+            let mut held_stream = None;
+            let payload = serde_json::to_vec(&(LifecyclePhase::Prepare, &id)).expect("json");
+            let status = supervise_worker_with_poll(
+                &mut supervisor,
+                &listener,
+                &mut guard,
+                &AtomicBool::new(false),
+                &AtomicBool::new(false),
+                |_| {
+                    let mut stream = UnixStream::connect(&sock_path).expect("connect post-exit");
+                    stream.write_all(&payload).expect("write prepare");
+                    stream.shutdown(Shutdown::Write).expect("shutdown write");
+                    held_stream = Some(stream);
+                    Ok(true)
+                },
+            )
+            .expect("valid post-exit lifecycle message must drain cleanly");
+            let mut reply = Vec::new();
+            let _read = held_stream
+                .expect("stream opened")
+                .read_to_end(&mut reply)
+                .expect("read ok reply");
+            assert_eq!(reply, b"ok");
+            assert!(status.success() || status.code().is_none());
+            assert!(guard.child.is_none());
+            assert_eq!(test_kill_process(pid), Err(Errno::SRCH));
+        }
     }
 }
 
@@ -3725,6 +4017,283 @@ mod proptests {
                     .map(|index| format!("{prefix}-{index}"))
                     .collect();
                 super::super::test_support::coordinator_scenario(&ids, jobs, proof_killed);
+            }
+
+            #[test]
+            #[expect(
+                clippy::expect_used,
+                reason = "supervise_worker teardown property fixture setup must succeed"
+            )]
+            fn stops_worker_before_returning_poll_error_across_messages(
+                msg in "poll_[a-z0-9]{2,8}",
+            ) {
+                use super::super::{
+                    ExecutionError, GitTreeId, Journal, WorkerChildGuard, WorkerSupervisor,
+                    supervise_worker_with_poll,
+                };
+                use core::sync::atomic::AtomicBool;
+                use core::time::Duration;
+                use rustix::io::Errno;
+                use rustix::process::{Pid, test_kill_process};
+                use std::io;
+                use std::os::unix::net::UnixListener;
+                use std::os::unix::process::CommandExt as _;
+                use std::process::Command;
+
+                let dir = tempfile::Builder::new()
+                    .prefix("rti-sup-")
+                    .tempdir_in("/tmp")
+                    .expect("short tempdir for unix socket");
+                let listener = UnixListener::bind(dir.path().join("hook")).expect("bind socket");
+                listener.set_nonblocking(true).expect("nonblocking socket");
+                let tree = GitTreeId::try_new("0".repeat(40)).expect("tree id");
+                let journal = Journal::create(dir.path(), &tree).expect("journal");
+                let mut supervisor =
+                    WorkerSupervisor::new(0, dir.path(), &[], &journal).expect("empty supervisor");
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args(["-c", "sleep 30"]).process_group(0);
+                let spawned = cmd.spawn().expect("spawn live worker");
+                let pid = Pid::from_raw(i32::try_from(spawned.id()).expect("pid fits i32"))
+                    .expect("positive pid");
+                let mut guard = WorkerChildGuard::new(spawned, Duration::from_millis(100));
+                let global_cancel = AtomicBool::new(false);
+                let local_cancel = AtomicBool::new(false);
+                let err = supervise_worker_with_poll(
+                    &mut supervisor,
+                    &listener,
+                    &mut guard,
+                    &global_cancel,
+                    &local_cancel,
+                    |_| Err(ExecutionError::Io(io::Error::other(msg.clone()))),
+                )
+                .expect_err("injected poll error must propagate");
+                let matched = matches!(
+                    &err,
+                    ExecutionError::Io(io_err) if io_err.to_string() == msg
+                );
+                prop_assert!(matched);
+                prop_assert!(guard.child.is_none());
+                prop_assert_eq!(test_kill_process(pid), Err(Errno::SRCH));
+            }
+
+            #[test]
+            #[expect(
+                clippy::expect_used,
+                reason = "supervise_worker lifecycle error property fixture must succeed"
+            )]
+            fn tears_down_worker_on_cancel_and_malformed_lifecycle_messages(
+                payload in "bad_[a-z0-9]{2,8}",
+            ) {
+                use super::super::{
+                    ExecutionError, GitTreeId, Journal, WorkerChildGuard, WorkerSupervisor,
+                    supervise_worker_with_poll,
+                };
+                use core::sync::atomic::AtomicBool;
+                use core::time::Duration;
+                use rustix::io::Errno;
+                use rustix::process::{Pid, test_kill_process};
+                use std::io::Write as _;
+                use std::net::Shutdown;
+                use std::os::unix::net::{UnixListener, UnixStream};
+                use std::os::unix::process::CommandExt as _;
+                use std::process::Command;
+
+                let dir = tempfile::Builder::new()
+                    .prefix("rti-sup-")
+                    .tempdir_in("/tmp")
+                    .expect("short tempdir for unix socket");
+                let sock_path = dir.path().join("hook");
+                let listener = UnixListener::bind(&sock_path).expect("bind socket");
+                listener.set_nonblocking(true).expect("nonblocking socket");
+                let tree = GitTreeId::try_new("0".repeat(40)).expect("tree id");
+                let journal = Journal::create(dir.path(), &tree).expect("journal");
+                let mut supervisor =
+                    WorkerSupervisor::new(0, dir.path(), &[], &journal).expect("empty supervisor");
+
+                let mut cancel_cmd = Command::new("/bin/sh");
+                cancel_cmd.args(["-c", "sleep 30"]).process_group(0);
+                let cancel_child = cancel_cmd.spawn().expect("spawn cancel worker");
+                let cancel_pid = Pid::from_raw(i32::try_from(cancel_child.id()).expect("pid"))
+                    .expect("positive pid");
+                let mut cancel_guard =
+                    WorkerChildGuard::new(cancel_child, Duration::from_millis(80));
+                let cancel_err = supervise_worker_with_poll(
+                    &mut supervisor,
+                    &listener,
+                    &mut cancel_guard,
+                    &AtomicBool::new(false),
+                    &AtomicBool::new(true),
+                    |_| Ok(false),
+                );
+                let is_cancelled = matches!(cancel_err, Err(ExecutionError::ParallelCancelled));
+                prop_assert!(is_cancelled);
+                prop_assert!(cancel_guard.child.is_none());
+                prop_assert_eq!(test_kill_process(cancel_pid), Err(Errno::SRCH));
+
+                let mut active_stream = UnixStream::connect(&sock_path).expect("connect active");
+                active_stream
+                    .write_all(payload.as_bytes())
+                    .expect("write active malformed");
+                active_stream
+                    .shutdown(Shutdown::Write)
+                    .expect("shutdown active");
+                let mut active_cmd = Command::new("/bin/sh");
+                active_cmd.args(["-c", "sleep 30"]).process_group(0);
+                let active_child = active_cmd.spawn().expect("spawn active worker");
+                let active_pid = Pid::from_raw(i32::try_from(active_child.id()).expect("pid"))
+                    .expect("positive pid");
+                let mut active_guard =
+                    WorkerChildGuard::new(active_child, Duration::from_millis(80));
+                let active_err = supervise_worker_with_poll(
+                    &mut supervisor,
+                    &listener,
+                    &mut active_guard,
+                    &AtomicBool::new(false),
+                    &AtomicBool::new(false),
+                    |_| Ok(false),
+                );
+                let is_active_json = matches!(active_err, Err(ExecutionError::Json(_)));
+                prop_assert!(is_active_json);
+                prop_assert!(active_guard.child.is_none());
+                prop_assert_eq!(test_kill_process(active_pid), Err(Errno::SRCH));
+
+                let mut post_cmd = Command::new("/bin/sh");
+                post_cmd.args(["-c", "sleep 30"]).process_group(0);
+                let post_child = post_cmd.spawn().expect("spawn post-exit worker");
+                let post_pid = Pid::from_raw(i32::try_from(post_child.id()).expect("pid"))
+                    .expect("positive pid");
+                let mut post_guard = WorkerChildGuard::new(post_child, Duration::from_millis(80));
+                let mut held_post_stream = None;
+                let post_err = supervise_worker_with_poll(
+                    &mut supervisor,
+                    &listener,
+                    &mut post_guard,
+                    &AtomicBool::new(false),
+                    &AtomicBool::new(false),
+                    |_| {
+                        let mut post_stream =
+                            UnixStream::connect(&sock_path).expect("connect post");
+                        post_stream
+                            .write_all(payload.as_bytes())
+                            .expect("write post malformed");
+                        post_stream
+                            .shutdown(Shutdown::Write)
+                            .expect("shutdown post");
+                        held_post_stream = Some(post_stream);
+                        Ok(true)
+                    },
+                );
+                drop(held_post_stream);
+                let is_post_json = matches!(post_err, Err(ExecutionError::Json(_)));
+                prop_assert!(is_post_json);
+                prop_assert!(post_guard.child.is_none());
+                prop_assert_eq!(test_kill_process(post_pid), Err(Errno::SRCH));
+            }
+
+            #[test]
+            #[expect(
+                clippy::expect_used,
+                reason = "post-exit valid lifecycle property fixture setup must succeed"
+            )]
+            fn drains_valid_post_exit_lifecycle_message_across_ids(
+                raw_id in "[a-z][a-z0-9]{1,6}",
+            ) {
+                use super::super::{
+                    Challenge, GitTreeId, Journal, WorkerChildGuard, WorkerSupervisor,
+                    supervise_worker_with_poll,
+                };
+                use crate::checkout::LifecyclePhase;
+                use crate::mutation::{Candidate, MutantId, MutationCampaign};
+                use crate::selection::TestPrefix;
+                use crate::workspace::{PackageName, SourcePath, TargetKind, TargetName};
+                use crate::{EditSpan, SourceSubstitution};
+                use core::sync::atomic::AtomicBool;
+                use core::time::Duration;
+                use rustix::io::Errno;
+                use rustix::process::{Pid, test_kill_process};
+                use std::fs;
+                use std::io::{Read as _, Write as _};
+                use std::net::Shutdown;
+                use std::os::unix::net::{UnixListener, UnixStream};
+                use std::os::unix::process::CommandExt as _;
+                use std::process::Command;
+                use std::sync::Arc;
+
+                let dir = tempfile::Builder::new()
+                    .prefix("rti-post-")
+                    .tempdir_in("/tmp")
+                    .expect("short tempdir for unix socket");
+                let sock_path = dir.path().join("hook");
+                let listener = UnixListener::bind(&sock_path).expect("bind socket");
+                listener.set_nonblocking(true).expect("nonblocking socket");
+                fs::write(dir.path().join("a.rs"), b"pub fn f() -> u8 { 1 }\n").expect("write a.rs");
+                let id = MutantId::try_new(raw_id).expect("mutant id");
+                let challenge = Challenge {
+                    candidate: Candidate {
+                        id: id.clone(),
+                        campaign: MutationCampaign::Rust,
+                        package: PackageName::try_new(String::from("demo")).expect("pkg"),
+                        file: SourcePath::try_new(String::from("a.rs")).expect("path"),
+                        function: Some(String::from("f")),
+                        substitution: Arc::new(
+                            SourceSubstitution::try_new(
+                                EditSpan::try_new(19, 20).expect("span"),
+                                String::from("1"),
+                                String::from("2"),
+                            )
+                            .expect("substitution"),
+                        ),
+                    },
+                    external_property: None,
+                    external_unit: None,
+                    target_kind: TargetKind::Lib,
+                    target_name: TargetName::try_new(String::from("demo")).expect("target"),
+                    unit_prefixes: vec![
+                        TestPrefix::try_new(String::from("tests::f::")).expect("u"),
+                    ],
+                    property_prefixes: vec![
+                        TestPrefix::try_new(String::from("proptests::f::")).expect("p"),
+                    ],
+                    verus_verified: false,
+                };
+                let tree = GitTreeId::try_new("0".repeat(40)).expect("tree id");
+                let journal = Journal::create(dir.path(), &tree).expect("journal");
+                let mut supervisor =
+                    WorkerSupervisor::new(0, dir.path(), &[challenge], &journal)
+                        .expect("supervisor");
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args(["-c", "exit 0"]).process_group(0);
+                let child = cmd.spawn().expect("spawn worker");
+                let pid =
+                    Pid::from_raw(i32::try_from(child.id()).expect("pid")).expect("positive pid");
+                let mut guard = WorkerChildGuard::new(child, Duration::from_millis(80));
+                let mut held_stream = None;
+                let payload = serde_json::to_vec(&(LifecyclePhase::Prepare, &id)).expect("json");
+                let status = supervise_worker_with_poll(
+                    &mut supervisor,
+                    &listener,
+                    &mut guard,
+                    &AtomicBool::new(false),
+                    &AtomicBool::new(false),
+                    |_| {
+                        let mut stream =
+                            UnixStream::connect(&sock_path).expect("connect post-exit");
+                        stream.write_all(&payload).expect("write prepare");
+                        stream.shutdown(Shutdown::Write).expect("shutdown write");
+                        held_stream = Some(stream);
+                        Ok(true)
+                    },
+                )
+                .expect("valid post-exit lifecycle message drains cleanly");
+                let mut reply = Vec::new();
+                let _read = held_stream
+                    .expect("stream opened")
+                    .read_to_end(&mut reply)
+                    .expect("read ok reply");
+                prop_assert_eq!(reply, b"ok");
+                prop_assert!(status.success() || status.code().is_none());
+                prop_assert!(guard.child.is_none());
+                prop_assert_eq!(test_kill_process(pid), Err(Errno::SRCH));
             }
         }
     }
