@@ -46,7 +46,7 @@ use crate::checkout::{Edit, GitTreeId};
 use crate::discovery::{OraclePhase, RunnerAction, Supervision, diagnostic, runner, write_config};
 use crate::mutation::{Candidate, Challenge, MutantId, MutationCampaign};
 use crate::workspace::PackageName;
-use crate::{CheckEvidence, Journal};
+use crate::{CheckEvidence, Journal, JournalEvent};
 use core::num::NonZeroUsize;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -156,11 +156,11 @@ fn resolve_schedule(
                 effective_target,
                 Path::new("cargo"),
             )? {
-                journal.record(
+                journal.record(&JournalEvent::activity(
                     "parallel_fallback_serial",
                     None,
-                    &json!({"reason": reason.as_str()}),
-                )?;
+                    json!({"reason": reason.as_str()}),
+                )?)?;
                 Ok(Schedule::Serial {
                     verus_threads: Some(budget.jobs()),
                 })
@@ -212,14 +212,14 @@ where
         }
     }
     let target_dirs = artifacts::cargo_target(&campaign.root, cargo_target)?;
-    journal.record(
+    journal.record(&JournalEvent::activity(
         "cargo_target_selected",
         None,
-        &json!({
+        json!({
             "configured": target_dirs.configured(),
             "effective": target_dirs.effective(),
         }),
-    )?;
+    )?)?;
     let schedule = resolve_schedule(&campaign, target_dirs.effective(), jobs, &journal)?;
     fs::write(
         directory.join("campaign.json"),
@@ -259,15 +259,15 @@ where
                 selected.len(),
                 target_dirs.effective().to_path_buf(),
             )?;
-            journal.record(
+            journal.record(&JournalEvent::activity(
                 "parallel_plan_selected",
                 None,
-                &json!({
+                json!({
                     "jobs": budget.jobs().get(),
                     "workers": budget.workers().get(),
                     "verus_threads": budget.verus_threads().get(),
                 }),
-            )?;
+            )?)?;
             let mut command = Command::new(env::current_exe()?);
             command
                 .current_dir(&campaign.root)
@@ -356,11 +356,10 @@ fn validate_report(
     for (id, row) in rows {
         match corroborate(directory, id, row) {
             Ok(observation) => {
-                journal.record(
-                    "mutant_verdict",
-                    Some(id),
-                    &serde_json::to_value(&observation)?,
-                )?;
+                journal.record(&JournalEvent::MutantVerdict {
+                    details: serde_json::to_value(&observation)?,
+                    mutant: id.clone(),
+                })?;
                 observations.push(observation);
             }
             Err(error) => failures.push(IncompleteMutant {
@@ -654,7 +653,11 @@ fn oracle_with(
     }
     let journal = Journal::open(&campaign.output, &campaign.tree)?;
     let id = candidate.map(|item| &item.candidate.id);
-    journal.record("oracle_started", id, &json!({"package":package}))?;
+    journal.record(&JournalEvent::activity(
+        "oracle_started",
+        id,
+        json!({"package":package}),
+    )?)?;
     let mut targets = BTreeSet::new();
     for item in candidate
         .into_iter()
@@ -666,7 +669,11 @@ fn oracle_with(
         {
             let scope =
                 json!({"package":package,"target":item.target_name,"kind":item.target_kind});
-            journal.record("verification_started", id, &scope)?;
+            journal.record(&JournalEvent::activity(
+                "verification_started",
+                id,
+                scope.clone(),
+            )?)?;
             let checked = verify::target(
                 &campaign,
                 item,
@@ -678,7 +685,11 @@ fn oracle_with(
             );
             let details =
                 json!({"scope":scope,"error":checked.as_ref().err().map(ToString::to_string)});
-            journal.record("verification_finished", id, &details)?;
+            journal.record(&JournalEvent::activity(
+                "verification_finished",
+                id,
+                details,
+            )?)?;
             if checked? == verify::TargetOutcome::StructureRejected {
                 return Ok(());
             }

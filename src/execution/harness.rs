@@ -9,7 +9,7 @@ use crate::coverage::{
 use crate::mutation::{ExternalSuiteScope, MutantId};
 use crate::selection::{TestName, TestNameError, TestPrefix};
 use crate::workspace::{ExternalTestTarget, TargetKind, TargetName};
-use crate::{CheckEvidence, Journal, PropertyOutcome, SuiteClass, UnitOutcome};
+use crate::{CheckEvidence, Journal, JournalEvent, PropertyOutcome, SuiteClass, UnitOutcome};
 use crate::{artifacts, checkout, equivalent};
 use core::convert::Infallible;
 use core::num::NonZeroU64;
@@ -368,11 +368,11 @@ fn run_build_with_interrupt(
         .get_args()
         .map(|arg| arg.to_string_lossy())
         .collect::<Vec<_>>();
-    journal.record(
+    journal.record(&JournalEvent::activity(
         "test_build_started",
         id,
-        &json!({"executable":"cargo","arguments":args}),
-    )?;
+        json!({"executable":"cargo","arguments":args}),
+    )?)?;
     let output = output_checked(command, interrupted).map_err(map_subprocess_error)?;
     let records: Vec<Value> = serde_json::Deserializer::from_slice(&output.stdout)
         .into_iter()
@@ -1216,17 +1216,17 @@ fn run_mutant_suites(
     let observed_suite = |suite_class: SuiteClass, bin: &Binary, names: &BTreeSet<TestName>| {
         let label = suite_class.as_str();
         let log = campaign.output.join(format!("{id}.{label}.log"));
-        journal.record(
+        journal.record(&JournalEvent::activity(
             "suite_started",
             Some(id),
-            &json!({"suite":label,"tests":names,"log":log}),
-        )?;
+            json!({"suite":label,"tests":names,"log":log}),
+        )?)?;
         let suite_outcome = suite(bin, names, &log);
         let detail = match suite_outcome.as_ref() {
             Ok(completed) => json!({"suite":label,"result":completed}),
             Err(error) => json!({"suite":label,"error":error.to_string()}),
         };
-        journal.record("suite_finished", Some(id), &detail)?;
+        journal.record(&JournalEvent::activity("suite_finished", Some(id), detail)?)?;
         suite_outcome
     };
     let (unit_thread, property_thread) = thread::scope(|threads| {
@@ -1336,11 +1336,11 @@ fn check_mutant(
             id: item.candidate.id.clone(),
         });
     }
-    journal.record(
+    journal.record(&JournalEvent::activity(
         "mutant_tests_built",
         Some(id),
-        &json!({"artifact":binary.path,"scope":scope}),
-    )?;
+        json!({"artifact":binary.path,"scope":scope}),
+    )?)?;
     let unit_binary = ext_unit_bin.as_ref().unwrap_or(&binary);
     let prop_binary = ext_prop_bin.as_ref().unwrap_or(&binary);
     let (unit, property) = {
@@ -1559,11 +1559,11 @@ fn worker_baseline_target_group(
             .map(|entry| (&entry.binary, &entry.tests)),
     ) {
         baseline_tests(bin, tests)?;
-        journal.record(
+        journal.record(&JournalEvent::activity(
             "worker_baseline_tests_passed",
             None,
-            &json!({"package": first.candidate.package, "artifact": bin.path, "tests": tests}),
-        )?;
+            json!({"package": first.candidate.package, "artifact": bin.path, "tests": tests}),
+        )?)?;
     }
     Ok(())
 }
@@ -1785,11 +1785,11 @@ fn baseline_target_group(
             .map(|entry| (&entry.binary, &entry.tests)),
     ) {
         baseline_tests(bin, tests)?;
-        journal.record(
+        journal.record(&JournalEvent::activity(
             "baseline_tests_passed",
             None,
-            &json!({"package":first.candidate.package ,"artifact":bin.path,"tests":tests}),
-        )?;
+            json!({"package":first.candidate.package ,"artifact":bin.path,"tests":tests}),
+        )?)?;
     }
     for (id, scope) in scopes {
         fs::write(

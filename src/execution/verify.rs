@@ -9,7 +9,7 @@ use super::{
     receipt,
 };
 use crate::workspace::TargetKind;
-use crate::{CheckEvidence, Journal};
+use crate::{CheckEvidence, Journal, JournalEvent};
 use core::num::NonZeroUsize;
 use core::result::Result as ParseResult;
 use serde_json::json;
@@ -499,21 +499,21 @@ fn initial_scope(
     if !mutant {
         let warmed = plan::resolve_scopes(campaign, cargo, None);
         if let Some(reason) = warmed.fallback_reason() {
-            journal.record(
+            journal.record(&JournalEvent::activity(
                 "verification_scope_fallback",
                 None,
-                &json!({"reason": reason}),
-            )?;
+                json!({"reason": reason}),
+            )?)?;
         }
         return Ok((plan::VerifyScope::Crate, false));
     }
     let resolved = plan::resolve_scopes(campaign, cargo, Some(&item.candidate));
     if let Some(reason) = resolved.fallback_reason() {
-        journal.record(
+        journal.record(&JournalEvent::activity(
             "verification_scope_fallback",
             Some(&item.candidate.id),
-            &json!({"reason": reason}),
-        )?;
+            json!({"reason": reason}),
+        )?)?;
     }
     Ok(plan::initial_mutant_scope(
         resolved.scopes().get(&item.candidate.id),
@@ -528,15 +528,15 @@ fn record_scope_fallback(
     to: &plan::VerifyScope,
     reason: &str,
 ) -> Result<(), ExecutionError> {
-    journal.record(
+    journal.record(&JournalEvent::activity(
         "verification_scope_fallback",
         Some(&item.candidate.id),
-        &json!({
+        json!({
             "from": from.as_json(),
             "to": to.as_json(),
             "reason": reason,
         }),
-    )?;
+    )?)?;
     Ok(())
 }
 
@@ -610,15 +610,15 @@ pub(super) fn target(
     let mut attempt: usize = 0;
     loop {
         let threads = plan::verus_num_threads(scope.is_single_function(), host_parallelism, jobs);
-        journal.record(
+        journal.record(&JournalEvent::activity(
             "verification_attempt",
             mutant.then_some(&item.candidate.id),
-            &json!({
+            json!({
                 "attempt": attempt,
                 "scope": scope.as_json(),
                 "threads": threads.get(),
             }),
-        )?;
+        )?)?;
         // Warm Cargo skips verifier output. Pass a per-attempt `--log-dir` to the root crate via
         // `cargo-verus verify`/`focus --fwd-verus-args-to roots`, preserving dependency fingerprints.
         let marker = tempfile::Builder::new()
