@@ -1,6 +1,9 @@
 //! Typed run-report primitives and models produced by foreground verification.
 
 use super::Request;
+use crate::Status;
+use crate::checkout::GitTreeId;
+use crate::coverage::{CoverageRow, TestsReport};
 use crate::mutation::MutantId;
 use crate::selection::{FunctionIdentity, TestPrefix};
 use crate::workspace::{NonProductionReason, PackageName, SourcePath, TargetName};
@@ -269,6 +272,44 @@ pub struct ScopeEntry {
     pub target: TargetName,
     /// Attributable unit test prefixes.
     pub unit_prefixes: Vec<TestPrefix>,
+}
+
+/// Typed foreground verification report returned by the driver and serialized at egress.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct RunReport {
+    /// Per-function isolated coverage rows when coverage executed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<Vec<CoverageRow>>,
+    /// Diagnostic recorded when a run is incomplete or superseded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Path to the append-only `events.jsonl` journal created for this run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub events: Option<PathBuf>,
+    /// Source-independent foundation checks attested for declaration changes.
+    pub foundation_checks: Vec<String>,
+    /// Corroborated mutation observations emitted by the campaign.
+    pub mutants: Vec<MutantReport>,
+    /// Selected production functions and their attributable test suites.
+    pub scope: Vec<ScopeEntry>,
+    /// Explicit non-diff scope selector when `--function` or `--all-functions` was used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope_request: Option<ScopeRequest>,
+    /// Human-readable description of the requested scope or Git comparison.
+    pub selection: String,
+    /// Non-production files skipped cleanly during diff scoping.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<SkippedFile>,
+    /// Closed terminal status; journal publication verifies it via `Journal::finish` on egress.
+    pub status: Status,
+    /// Aggregate test-only verification summary when fast test mode executed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tests: Option<TestsReport>,
+    /// Captured working tree Git object ID, or `None` if failure occurred before capture.
+    pub working_tree: Option<GitTreeId>,
+    /// Selected production functions whose spans yielded zero viable mutation sites.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub zero_mutant_functions: Vec<ZeroMutantFunction>,
 }
 
 #[cfg(test)]
