@@ -39,7 +39,7 @@ use std::{
 };
 
 pub(crate) use graph::all_production_targets_at;
-pub use graph::{Target, TargetKind, source_targets_at};
+pub use graph::{NonProductionReason, Target, TargetKind, source_targets_at};
 pub(crate) use identity::ExternalTestTargets;
 pub use identity::{
     BadPackageName, BadTargetName, ExternalTestTarget, PackageName, PackageNameError, TargetKey,
