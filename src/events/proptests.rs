@@ -436,6 +436,56 @@ mod journal {
             }
 
             #[test]
+            fn rejects_diagnostics_on_completed_statuses(
+                diagnostic in "[A-Za-z][A-Za-z0-9 ]{0,24}",
+                killed in any::<bool>(),
+            ) {
+                use std::io::ErrorKind;
+                let run = Run::new("tree")?;
+                let row = mutant("M", if killed { json!("proof") } else { json!("open") }, killed);
+                run.attest(&row)?;
+                let mut completed = report("tree", if killed { "passed" } else { "survived" }, json!([row]));
+                completed["error"] = json!(&diagnostic);
+                let err = run.log.finish(&completed).unwrap_err();
+                prop_assert_eq!(err.kind(), ErrorKind::InvalidData);
+                prop_assert_eq!(
+                    err.to_string(),
+                    "reported status disagrees with the presence of a diagnostic"
+                );
+
+                let failed_run = Run::new("tree")?;
+                let failed_tests = json!({
+                    "passed": false,
+                    "unit_tests": 1,
+                    "property_tests": 1,
+                    "missing": [],
+                    "failures": [{"package": "demo", "target": "demo", "tests": 1, "output": "boom"}],
+                });
+                failed_run.log.record("tests_executed", None, &failed_tests)?;
+                let mut failed = report("tree", "failed", json!([]));
+                failed["tests"] = failed_tests;
+                failed["error"] = json!(&diagnostic);
+                let failed_err = failed_run.log.finish(&failed).unwrap_err();
+                prop_assert_eq!(failed_err.kind(), ErrorKind::InvalidData);
+                prop_assert_eq!(
+                    failed_err.to_string(),
+                    "reported status disagrees with the presence of a diagnostic"
+                );
+
+                let superseded_run = Run::new("tree")?;
+                superseded_run.log.record("source_superseded", None, &json!(&diagnostic))?;
+                let superseded_err = superseded_run
+                    .log
+                    .finish(&report("tree", "superseded", json!([])))
+                    .unwrap_err();
+                prop_assert_eq!(superseded_err.kind(), ErrorKind::InvalidData);
+                prop_assert_eq!(
+                    superseded_err.to_string(),
+                    "reported status disagrees with the presence of a diagnostic"
+                );
+            }
+
+            #[test]
             fn completed_selections_preserve_git_reference_bytes(padding in "[ \t]{0,4}", legal in prop_oneof![Just(""),Just("\u{a0}"),Just("\u{2003}"),Just("ref")], killed in any::<bool>()) {
                 use std::io::ErrorKind;
                 let run=Run::new("tree")?;
