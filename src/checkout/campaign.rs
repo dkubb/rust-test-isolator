@@ -1126,11 +1126,13 @@ pub(super) fn run(
     })
 }
 
-/// Run a non-mutating command under checkout supervision with an idle and hard timeout budget.
-pub(super) fn run_with_timeout(
+/// Run a non-mutating command under checkout supervision with an idle and hard timeout budget
+/// using an injectable exit-poll predicate.
+fn run_with_timeout_with_poll(
     checkout: &Checkout,
     command: &mut Command,
     budget: TimeoutBudget,
+    mut poll: impl FnMut(&Child) -> Result<bool, CheckoutError>,
 ) -> Result<TimedOutput, CheckoutError> {
     command.env_remove("RTI_PARENT_EVIDENCE");
     checkout.watch.boundary(None)?;
@@ -1147,12 +1149,13 @@ pub(super) fn run_with_timeout(
     let mut last_bytes: u64 = 0;
     let completed = loop {
         if let Err(err) = checkout.watch.check(None) {
-            break Err(err);
+            break SupervisionOutcome::NeedsStop(Err(err));
         }
-        match exited(&child) {
-            Ok(true) => break Ok(SuperviseOutcome::Exited),
+        match poll(&child) {
+            Ok(true) => break SupervisionOutcome::Exited(SuperviseOutcome::Exited),
             Ok(false) => {}
-            Err(err) => break Err(err),
+            Err(err) if is_echild_error(&err) => break SupervisionOutcome::LostOwnership(err),
+            Err(err) => break SupervisionOutcome::NeedsStop(Err(err)),
         }
         if let Ok(meta) = stdout.metadata()
             && meta.len() > last_bytes
@@ -1164,31 +1167,13 @@ pub(super) fn run_with_timeout(
         if hard_deadline.is_some_and(|limit| current >= limit)
             || idle_deadline.is_some_and(|limit| current >= limit)
         {
-            break Ok(SuperviseOutcome::TimedOut);
+            break SupervisionOutcome::NeedsStop(Ok(SuperviseOutcome::TimedOut));
         }
         thread::sleep(Duration::from_millis(5));
     };
-    let reaped = if !matches!(completed, Ok(SuperviseOutcome::Exited))
-        && matches!(stop(&child), StopOutcome::LostOwnership)
-    {
-        Err(CheckoutError::Errno(Errno::CHILD))
-    } else {
-        reap(&mut child)
-    };
-    let outcome = match completed {
-        Err(err) => {
-            let diagnostic = match reaped {
-                Ok(_) => err,
-                Err(cleanup) => CheckoutError::ProcessCleanupFailed {
-                    cleanup: Box::new(cleanup),
-                    err: Box::new(err),
-                },
-            };
-            return checkout.watch.remember(Err(diagnostic));
-        }
-        Ok(outcome) => outcome,
-    };
-    let status = checkout.watch.remember(reaped)?;
+    let (outcome, status) = checkout
+        .watch
+        .remember(finish_supervised_child(&mut child, completed, stop))?;
     let stderr = bytes(error_file);
     let output = bytes(stdout);
     checkout.attest_post_run()?;
@@ -1201,6 +1186,15 @@ pub(super) fn run_with_timeout(
         SuperviseOutcome::Exited => TimedOutput::Exited(captured),
         SuperviseOutcome::TimedOut => TimedOutput::TimedOut(captured),
     })
+}
+
+/// Run a non-mutating command under checkout supervision with an idle and hard timeout budget.
+pub(super) fn run_with_timeout(
+    checkout: &Checkout,
+    command: &mut Command,
+    budget: TimeoutBudget,
+) -> Result<TimedOutput, CheckoutError> {
+    run_with_timeout_with_poll(checkout, command, budget, exited)
 }
 
 /// Combine a supervision result with its process-group reap result so
@@ -3324,6 +3318,79 @@ mod tests {
                 },
             );
         }
+
+        #[test]
+        fn distinguishes_real_leader_echild_from_non_echild_poll_errors() {
+            use super::super::{exited, run_with_timeout_with_poll};
+            use rustix::io::Errno;
+            use rustix::process::{Pid, WaitOptions, test_kill_process, waitpid};
+            use std::thread;
+            use std::time::{Duration, Instant};
+
+            const EXIT_OK: i32 = 0;
+
+            let fixture = Fixture::create();
+            fixture.write("src/lib.rs", b"pub fn ok() {}\n");
+
+            // 1. Real kernel ECHILD after external reaping classifies as LostOwnership.
+            with_silent_watch(&fixture, &[], |snapshot, _send| {
+                let mut fast = Command::new("/bin/sh");
+                fast.args(["-c", "exit 0"]);
+                let mut reaped_once = false;
+                let err = run_with_timeout_with_poll(
+                    snapshot,
+                    &mut fast,
+                    TimeoutBudget::try_new(5_000, 5_000).expect("valid budget"),
+                    |child| {
+                        if !reaped_once {
+                            reaped_once = true;
+                            let pid =
+                                Pid::from_raw(i32::try_from(child.id()).expect("pid fits i32"))
+                                    .expect("positive pid");
+                            let (_reaped_pid, status) = waitpid(Some(pid), WaitOptions::empty())
+                                .expect("reap leader externally")
+                                .expect("leader exited");
+                            assert_eq!(status.exit_status(), Some(EXIT_OK));
+                        }
+                        // Now `exited(child)` calls kernel `waitid` on an already-reaped PID -> ECHILD.
+                        exited(child)
+                    },
+                )
+                .err()
+                .expect("real kernel ECHILD must propagate");
+                assert!(matches!(err, CheckoutError::Errno(Errno::CHILD)));
+            });
+
+            // 2. Non-ECHILD poll error stops and reaps the live child before returning.
+            with_silent_watch(&fixture, &[], |snapshot, _send| {
+                let ready = fixture.paths.root.join("target/poll-err-ready");
+                let mut live = Command::new("/bin/sh");
+                live.args(["-c", "sleep 30 & : > \"$1\"; wait", "_"])
+                    .arg(&ready);
+                let mut live_pid_raw = None;
+                let err = run_with_timeout_with_poll(
+                    snapshot,
+                    &mut live,
+                    TimeoutBudget::try_new(5_000, 5_000).expect("valid budget"),
+                    |child| {
+                        let wait = Instant::now();
+                        while !ready.exists() && wait.elapsed() < Duration::from_secs(4) {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        live_pid_raw = Some(child.id());
+                        Err(CheckoutError::Errno(Errno::INVAL))
+                    },
+                )
+                .err()
+                .expect("non-ECHILD poll error must propagate");
+                assert!(matches!(err, CheckoutError::Errno(Errno::INVAL)));
+                let live_pid = Pid::from_raw(
+                    i32::try_from(live_pid_raw.expect("saw child")).expect("pid fits i32"),
+                )
+                .expect("positive pid");
+                assert_eq!(test_kill_process(live_pid), Err(Errno::SRCH));
+            });
+        }
     }
 
     mod run_bounded {
@@ -4778,6 +4845,76 @@ mod proptests {
                         ));
                     },
                 );
+            }
+
+            #[test]
+            fn distinguishes_real_leader_echild_from_non_echild_poll_errors_across_tokens(
+                token in "[a-z]{2,8}",
+            ) {
+                use super::super::{exited, run_with_timeout_with_poll};
+                use rustix::io::Errno;
+                use rustix::process::{Pid, WaitOptions, test_kill_process, waitpid};
+                use std::thread;
+                use std::time::{Duration, Instant};
+
+                let fixture = Fixture::create();
+                fixture.write("src/lib.rs", b"pub fn ok() {}\n");
+
+                with_silent_watch(&fixture, &[], |snapshot, _send| {
+                    let mut fast = Command::new("/bin/sh");
+                    fast.args(["-c", "exit 0"]);
+                    let mut reaped_once = false;
+                    let err = run_with_timeout_with_poll(
+                        snapshot,
+                        &mut fast,
+                        TimeoutBudget::try_new(5_000, 5_000).expect("valid budget"),
+                        |child| {
+                            if !reaped_once {
+                                reaped_once = true;
+                                let pid = Pid::from_raw(
+                                    i32::try_from(child.id()).expect("pid fits i32"),
+                                )
+                                .expect("positive pid");
+                                let _reaped = waitpid(Some(pid), WaitOptions::empty())
+                                    .expect("reap externally")
+                                    .expect("exited");
+                            }
+                            exited(child)
+                        },
+                    )
+                    .err()
+                .expect("real kernel ECHILD must propagate");
+                    assert!(matches!(err, CheckoutError::Errno(Errno::CHILD)));
+                });
+
+                with_silent_watch(&fixture, &[], |snapshot, _send| {
+                    let ready = fixture.paths.root.join(format!("target/poll-err-{token}"));
+                    let mut live = Command::new("/bin/sh");
+                    live.args(["-c", "sleep 30 & : > \"$1\"; wait", "_"])
+                        .arg(&ready);
+                    let mut live_pid_raw = None;
+                    let err = run_with_timeout_with_poll(
+                        snapshot,
+                        &mut live,
+                        TimeoutBudget::try_new(5_000, 5_000).expect("valid budget"),
+                        |child| {
+                            let wait = Instant::now();
+                            while !ready.exists() && wait.elapsed() < Duration::from_secs(4) {
+                                thread::sleep(Duration::from_millis(5));
+                            }
+                            live_pid_raw = Some(child.id());
+                            Err(CheckoutError::Errno(Errno::INVAL))
+                        },
+                    )
+                    .err()
+                .expect("non-ECHILD poll error must propagate");
+                    assert!(matches!(err, CheckoutError::Errno(Errno::INVAL)));
+                    let live_pid = Pid::from_raw(
+                        i32::try_from(live_pid_raw.expect("saw child")).expect("pid fits i32"),
+                    )
+                    .expect("positive pid");
+                    assert_eq!(test_kill_process(live_pid), Err(Errno::SRCH));
+                });
             }
         }
     }
