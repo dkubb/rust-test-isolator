@@ -253,6 +253,258 @@ struct Report<'run> {
     tests: Option<&'run Value>,
 }
 
+/// Typed journal framing, receipt, and terminal report validation errors.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+enum EventsError {
+    /// Activity appeared after projected mutant results began.
+    #[error("activity followed projected results")]
+    ActivityFollowedProjectedResults,
+    /// Activity appeared after the terminal `run_finished` event.
+    #[error("activity followed a terminal event")]
+    ActivityFollowedTerminal,
+    /// Terminal report combined aggregate `tests` with coverage or mutation evidence.
+    #[error("aggregate tests report cannot be combined with coverage or mutation evidence")]
+    CombinedTestsAndVerificationEvidence,
+    /// Completed report lacked a non-ASCII-whitespace selection string.
+    #[error("completed report has an empty selection")]
+    CompletedReportEmptySelection,
+    /// Completed report omitted a restored or observed mutant receipt.
+    #[error("completed report omitted a restoration or verdict")]
+    CompletedReportOmittedReceipt,
+    /// `coverage` field was not a JSON array.
+    #[error("coverage must be an array")]
+    CoverageNotArray,
+    /// Coverage row lacked its boolean `passed` field.
+    #[error("coverage row missing boolean passed field")]
+    CoverageRowMissingPassed,
+    /// Duplicate oracle verdict receipt for the same mutant.
+    #[error("duplicate oracle verdict")]
+    DuplicateOracleVerdict,
+    /// Duplicate restoration receipt for the same mutant.
+    #[error("duplicate restoration")]
+    DuplicateRestoration,
+    /// Duplicate run-wide receipt (`foundation_passed`, `source_superseded`, or `tests_executed`).
+    #[error("duplicate run receipt")]
+    DuplicateRunReceipt,
+    /// Foundation receipt array was empty.
+    #[error("empty foundation receipt")]
+    EmptyFoundationReceipt,
+    /// Journal file was empty.
+    #[error("empty journal")]
+    EmptyJournal,
+    /// Terminal report's `foundation_checks` disagreed with the recorded receipt.
+    #[error("foundation receipt disagrees with report")]
+    FoundationReceiptDisagrees,
+    /// Journal entry sequence, run identity, working tree, or header framing was inconsistent.
+    #[error("inconsistent journal sequence or identity")]
+    InconsistentSequenceOrIdentity,
+    /// Terminal projection wrote `mutant_result` entries without a closing `run_finished`.
+    #[error("interrupted terminal projection")]
+    InterruptedTerminalProjection,
+    /// Activity name was blank or reserved.
+    #[error("invalid activity name")]
+    InvalidActivityName,
+    /// Backwards-scan block length conversion failed.
+    #[error("invalid block length")]
+    InvalidBlockLength,
+    /// `foundation_checks` value was not a JSON array.
+    #[error("invalid foundation check list")]
+    InvalidFoundationCheckList,
+    /// Entry in `foundation_checks` was not a nonblank string.
+    #[error("invalid foundation check name")]
+    InvalidFoundationCheckName,
+    /// Header entry at sequence 0 was malformed.
+    #[error("invalid run header")]
+    InvalidRunHeader,
+    /// Sequence counter reached `u64::MAX`.
+    #[error("journal sequence exhausted")]
+    JournalSequenceExhausted,
+    /// Journal header recorded a different working tree than expected.
+    #[error("journal source differs from the expected tree")]
+    JournalSourceDiffers,
+    /// Tail entry followed a terminal record or had a discontinuous sequence.
+    #[error("journal tail follows a terminal or discontinuous record")]
+    JournalTailCorrupt,
+    /// Recorded oracle verdict payload was not a JSON object.
+    #[error("malformed oracle verdict")]
+    MalformedOracleVerdict,
+    /// Terminal `run_finished` details was not a JSON object.
+    #[error("malformed run summary")]
+    MalformedRunSummary,
+    /// Verdict `details["id"]` disagreed with the envelope `mutant`.
+    #[error("mismatched oracle verdict")]
+    MismatchedOracleVerdict,
+    /// Wire JSON line lacked the required `mutant` key.
+    #[error("missing field `mutant`")]
+    MissingFieldMutant,
+    /// Terminal report lacked `foundation_checks`.
+    #[error("missing foundation checks")]
+    MissingFoundationChecks,
+    /// Journal file had zero entries.
+    #[error("missing journal header")]
+    MissingJournalHeader,
+    /// Mutant-scoped receipt lacked a `mutant` ID.
+    #[error("missing mutant ID")]
+    MissingMutantId,
+    /// Reported mutant row had a missing or duplicated identity.
+    #[error("missing or duplicated mutation identity")]
+    MissingOrDuplicateMutationId,
+    /// Verdict receipt lacked `evidence`.
+    #[error("missing oracle evidence")]
+    MissingOracleEvidence,
+    /// Reported mutant lacked a prior `mutant_verdict` receipt.
+    #[error("missing oracle verdict")]
+    MissingOracleVerdict,
+    /// Verdict receipt lacked a valid non-empty `detail` witness.
+    #[error("missing oracle witness")]
+    MissingOracleWitness,
+    /// Terminal report lacked `selection`.
+    #[error("missing report selection")]
+    MissingReportSelection,
+    /// Terminal report lacked `status`.
+    #[error("missing report status")]
+    MissingReportStatus,
+    /// `source_superseded` receipt lacked a nonblank diagnostic string.
+    #[error("missing supersession diagnostic")]
+    MissingSupersessionDiagnostic,
+    /// Run-wide receipt carried a mutant ID.
+    #[error("mutant-scoped run receipt")]
+    MutantScopedRunReceipt,
+    /// Reported mutant's `closed` flag disagreed with `evidence.closed()`.
+    #[error("mutation closure disagrees with its evidence")]
+    MutationClosureDisagrees,
+    /// Journal entry sequence number skipped or repeated an ordinal.
+    #[error("noncontiguous journal sequence")]
+    NoncontiguousSequence,
+    /// Backwards-scan offset arithmetic overflowed.
+    #[error("offset overflow")]
+    OffsetOverflow,
+    /// Published mutant row disagreed with the earlier oracle verdict receipt.
+    #[error("oracle and final mutation evidence disagree")]
+    OracleFinalDisagree,
+    /// Oracle verdict's optional `closed` flag disagreed with `evidence.closed()`.
+    #[error("oracle closure disagrees with its evidence")]
+    OracleClosureDisagrees,
+    /// Published `outcome` label disagreed with `evidence`.
+    #[error("outcome label disagrees with oracle evidence")]
+    OutcomeLabelDisagrees,
+    /// Passing `tests` report had zero unit or property test counts.
+    #[error("passing tests summary requires positive unit and property counts")]
+    PassingTestsMissingCounts,
+    /// Published `property` label disagreed with `evidence`.
+    #[error("property label disagrees with oracle evidence")]
+    PropertyLabelDisagrees,
+    /// Terminal report `error` field was absent/nonblank mismatch with `source_superseded`.
+    #[error("report disagrees with source supersession receipt")]
+    ReportDisagreesWithSupersession,
+    /// Terminal report `error` field was not a nonblank string.
+    #[error("report diagnostic must be a nonblank string")]
+    ReportDiagnosticInvalid,
+    /// Terminal report was not a JSON object.
+    #[error("report must be an object")]
+    ReportNotObject,
+    /// Incomplete report omitted an observed verdict without a diagnostic.
+    #[error("report omitted a verdict without a diagnostic")]
+    ReportOmittedVerdictWithoutDiagnostic,
+    /// Terminal report lacked a `mutants` array.
+    #[error("report requires a mutants array")]
+    ReportRequiresMutantsArray,
+    /// Terminal report `working_tree` differed from the journal header.
+    #[error("report source differs from the journal")]
+    ReportSourceDiffers,
+    /// Reported `status` disagreed with the evidence summary.
+    #[error("reported status disagrees with the recorded evidence")]
+    StatusDisagreesWithEvidence,
+    /// Reported `status` disagreed with the presence or absence of an `error` diagnostic.
+    #[error("reported status disagrees with the presence of a diagnostic")]
+    StatusDisagreesWithDiagnostic,
+    /// Projected `mutant_result` lacked a mutant ID.
+    #[error("result missing mutant ID")]
+    ResultMissingMutantId,
+    /// Journal already had a terminal `mutant_result` or `run_finished` record.
+    #[error("run already finishing or finished")]
+    RunAlreadyFinished,
+    /// Run directory path lacked a nonblank UTF-8 filename.
+    #[error("run directory needs a nonempty UTF-8 name")]
+    RunDirectoryNameInvalid,
+    /// `skipped` entry lacked nonblank `path` and `reason` strings.
+    #[error("skipped entry requires nonblank path and reason")]
+    SkippedEntryInvalid,
+    /// `skipped` field was not a JSON array.
+    #[error("skipped must be an array")]
+    SkippedNotArray,
+    /// Terminal `run_finished` summary already contained a `mutants` field.
+    #[error("terminal summary cannot replace projected mutants")]
+    TerminalSummaryHasMutants,
+    /// `tests.failures` entry was not a non-empty JSON object.
+    #[error("tests failure entries must be nonempty objects")]
+    TestsFailureEntryInvalid,
+    /// `tests.missing` entry was not a nonblank string.
+    #[error("tests missing entries must be nonblank strings")]
+    TestsMissingEntryInvalid,
+    /// `tests.passed` disagreed with `missing` and `failures`.
+    #[error("tests passed flag disagrees with missing/failures entries")]
+    TestsPassedDisagrees,
+    /// Terminal report's `tests` disagreed with the recorded `tests_executed` receipt.
+    #[error("tests receipt disagrees with report")]
+    TestsReceiptDisagrees,
+    /// `tests` summary lacked its boolean `passed` field.
+    #[error("tests summary requires boolean passed field")]
+    TestsRequiresPassed,
+    /// `tests` summary lacked its `failures` array.
+    #[error("tests summary requires failures array")]
+    TestsRequiresFailures,
+    /// `tests` summary lacked its integer `property_tests` field.
+    #[error("tests summary requires integer property_tests field")]
+    TestsRequiresPropertyCount,
+    /// `tests` summary lacked its integer `unit_tests` field.
+    #[error("tests summary requires integer unit_tests field")]
+    TestsRequiresUnitCount,
+    /// `tests` summary lacked its `missing` array.
+    #[error("tests summary requires missing array")]
+    TestsRequiresMissing,
+    /// Journal line lacked a terminating newline.
+    #[error("truncated journal entry")]
+    TruncatedEntry,
+    /// Unexpected `mutant_result` appeared during finish or mismatched its payload ID.
+    #[error("unexpected or mismatched projected mutant")]
+    UnexpectedProjectedMutant,
+    /// Unexpected `run_finished` appeared during finish or carried a mutant ID.
+    #[error("unexpected terminal event")]
+    UnexpectedTerminalEvent,
+    /// Published `unit` label disagreed with `evidence`.
+    #[error("unit label disagrees with oracle evidence")]
+    UnitLabelDisagrees,
+    /// Verdict entry had no prior restoration for the same mutant.
+    #[error("verdict missing prior restoration")]
+    VerdictMissingRestoration,
+    /// Mutant row `file` field was not a canonical relative source path.
+    #[error("mutant row file must be a canonical relative source path")]
+    MutantRowFileInvalid,
+    /// `zero_mutant_functions` entry lacked nonblank `function`, `file`, and `reason`.
+    #[error("zero_mutant_functions entry requires nonblank function, file, and reason")]
+    ZeroMutantsEntryInvalid,
+    /// Function appeared in both `mutants` and `zero_mutant_functions`.
+    #[error("function cannot appear in both mutants and zero_mutant_functions")]
+    OverlappingMutantAndZeroMutant,
+    /// Restoration entry lacked a `mutant` ID.
+    #[error("restoration missing mutant ID")]
+    RestorationMissingMutantId,
+    /// Verdict entry lacked a `mutant` ID.
+    #[error("verdict missing mutant ID")]
+    VerdictMissingMutantId,
+    /// `zero_mutant_functions` field was not a JSON array.
+    #[error("zero_mutant_functions must be an array")]
+    ZeroMutantsNotArray,
+}
+
+impl From<EventsError> for io::Error {
+    #[inline]
+    fn from(error: EventsError) -> Self {
+        Self::new(io::ErrorKind::InvalidData, error)
+    }
+}
+
 /// A mutation verdict recorded by the runtime.
 #[derive(serde::Deserialize)]
 struct Observation {
@@ -267,12 +519,12 @@ struct Observation {
 /// Decode exactly one complete JSON Lines record while preserving underlying read errors.
 fn decode_entry(line: &str) -> io::Result<Entry> {
     if !line.ends_with('\n') {
-        return Err(invalid("truncated journal entry"));
+        return Err(EventsError::TruncatedEntry.into());
     }
     let object: serde_json::Value = serde_json::from_str(line)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     if object.get("mutant").is_none() {
-        return Err(invalid("missing field `mutant`"));
+        return Err(EventsError::MissingFieldMutant.into());
     }
     serde_json::from_str(line).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
@@ -304,21 +556,19 @@ impl Receipts {
             "restored" => {
                 let id = entry
                     .mutant
-                    .ok_or_else(|| invalid("restoration missing mutant ID"))?;
+                    .ok_or(EventsError::RestorationMissingMutantId)?;
                 if self.mutants.insert(id, MutantReceipt::Restored).is_some() {
-                    return Err(invalid("duplicate restoration"));
+                    return Err(EventsError::DuplicateRestoration.into());
                 }
             }
             "mutant_verdict" => {
-                let id = entry
-                    .mutant
-                    .ok_or_else(|| invalid("verdict missing mutant ID"))?;
+                let id = entry.mutant.ok_or(EventsError::VerdictMissingMutantId)?;
                 let state = self
                     .mutants
                     .get_mut(&id)
-                    .ok_or_else(|| invalid("verdict missing prior restoration"))?;
+                    .ok_or(EventsError::VerdictMissingRestoration)?;
                 if !state.record_verdict(entry.details) {
-                    return Err(invalid("duplicate oracle verdict"));
+                    return Err(EventsError::DuplicateOracleVerdict.into());
                 }
             }
             "foundation_passed" | "source_superseded" | "tests_executed" => {
@@ -328,7 +578,7 @@ impl Receipts {
                     _ => &mut self.foundation,
                 };
                 if !record_once(receipt, entry.details) {
-                    return Err(invalid("duplicate run receipt"));
+                    return Err(EventsError::DuplicateRunReceipt.into());
                 }
             }
             _ => {}
@@ -355,16 +605,16 @@ impl Receipts {
                 .and_then(Value::as_array)
                 .map_or(&[][..], Vec::as_slice)
         {
-            return Err(invalid("foundation receipt disagrees with report"));
+            return Err(EventsError::FoundationReceiptDisagrees.into());
         }
         let active_tests = if withdrawn { None } else { self.tests };
         if report.tests != active_tests.as_ref() {
-            return Err(invalid("tests receipt disagrees with report"));
+            return Err(EventsError::TestsReceiptDisagrees.into());
         }
         match (superseded, self.source_change) {
             (true, Some(diagnostic)) if report.fields.get("error") == Some(&diagnostic) => {}
             (false, None) => {}
-            _ => return Err(invalid("report disagrees with source supersession receipt")),
+            _ => return Err(EventsError::ReportDisagreesWithSupersession.into()),
         }
         for entry in &report.mutants {
             let id = &entry.0;
@@ -373,15 +623,15 @@ impl Receipts {
                 .mutants
                 .remove(id)
                 .and_then(MutantReceipt::into_observed)
-                .ok_or_else(|| invalid("missing oracle verdict"))?;
+                .ok_or(EventsError::MissingOracleVerdict)?;
             let fields = observed
                 .as_object()
-                .ok_or_else(|| invalid("malformed oracle verdict"))?;
+                .ok_or(EventsError::MalformedOracleVerdict)?;
             if fields
                 .iter()
                 .any(|(key, value)| row.get(key) != Some(value))
             {
-                return Err(invalid("oracle and final mutation evidence disagree"));
+                return Err(EventsError::OracleFinalDisagree.into());
             }
         }
         if matches!(
@@ -389,10 +639,10 @@ impl Receipts {
             Status::Passed | Status::Survived | Status::Failed
         ) && !self.mutants.is_empty()
         {
-            return Err(invalid("completed report omitted a restoration or verdict"));
+            return Err(EventsError::CompletedReportOmittedReceipt.into());
         }
         if !diagnosed && self.mutants.values().any(MutantReceipt::is_observed) {
-            return Err(invalid("report omitted a verdict without a diagnostic"));
+            return Err(EventsError::ReportOmittedVerdictWithoutDiagnostic.into());
         }
         Ok(())
     }
@@ -407,7 +657,7 @@ fn check_labels(row: &Value, evidence: crate::CheckEvidence) -> io::Result<()> {
         .get("outcome")
         .is_some_and(|tag| tag.as_str() != Some(outcome))
     {
-        return Err(invalid("outcome label disagrees with oracle evidence"));
+        return Err(EventsError::OutcomeLabelDisagrees.into());
     }
     if row
         .get("unit")
@@ -415,7 +665,7 @@ fn check_labels(row: &Value, evidence: crate::CheckEvidence) -> io::Result<()> {
         .transpose()?
         .is_some_and(|unit| Some(unit) != suites.map(|(expected, _)| expected))
     {
-        return Err(invalid("unit label disagrees with oracle evidence"));
+        return Err(EventsError::UnitLabelDisagrees.into());
     }
     if row
         .get("property")
@@ -423,7 +673,7 @@ fn check_labels(row: &Value, evidence: crate::CheckEvidence) -> io::Result<()> {
         .transpose()?
         .is_some_and(|property| Some(property) != suites.map(|(_, expected)| expected))
     {
-        return Err(invalid("property label disagrees with oracle evidence"));
+        return Err(EventsError::PropertyLabelDisagrees.into());
     }
     Ok(())
 }
@@ -434,25 +684,27 @@ fn check_activity(kind: &str, mutant: Option<&MutantId>, details: &Value) -> io:
     use serde::Deserialize as _;
 
     if kind.trim().is_empty() || matches!(kind, START | "mutant_result" | "run_finished") {
-        return Err(invalid("invalid activity name"));
+        return Err(EventsError::InvalidActivityName.into());
     }
     match kind {
-        "restored" | "mutant_verdict" if mutant.is_none() => Err(invalid("missing mutant ID")),
+        "restored" | "mutant_verdict" if mutant.is_none() => {
+            Err(EventsError::MissingMutantId.into())
+        }
         "mutant_verdict" => {
             if details.get("id").and_then(Value::as_str) != mutant.map(|id| id.as_inner().as_str())
             {
-                return Err(invalid("mismatched oracle verdict"));
+                return Err(EventsError::MismatchedOracleVerdict.into());
             }
             let supplied = details
                 .get("evidence")
-                .ok_or_else(|| invalid("missing oracle evidence"))?;
+                .ok_or(EventsError::MissingOracleEvidence)?;
             let evidence = crate::CheckEvidence::deserialize(supplied)?;
             check_labels(details, evidence)?;
             if details
                 .get("closed")
                 .is_some_and(|claim| claim.as_bool() != Some(evidence.closed()))
             {
-                return Err(invalid("oracle closure disagrees with its evidence"));
+                return Err(EventsError::OracleClosureDisagrees.into());
             }
             match details.get("detail") {
                 Some(witness) if witness.as_str().is_some_and(|text| !text.trim().is_empty()) => {
@@ -472,17 +724,17 @@ fn check_activity(kind: &str, mutant: Option<&MutantId>, details: &Value) -> io:
                 {
                     Ok(())
                 }
-                _ => Err(invalid("missing oracle witness")),
+                _ => Err(EventsError::MissingOracleWitness.into()),
             }
         }
         "source_superseded" | "foundation_passed" | "tests_executed" if mutant.is_some() => {
-            Err(invalid("mutant-scoped run receipt"))
+            Err(EventsError::MutantScopedRunReceipt.into())
         }
         "source_superseded" if details.as_str().is_none_or(|text| text.trim().is_empty()) => {
-            Err(invalid("missing supersession diagnostic"))
+            Err(EventsError::MissingSupersessionDiagnostic.into())
         }
         "foundation_passed" if foundation_checks(details)?.is_empty() => {
-            Err(invalid("empty foundation receipt"))
+            Err(EventsError::EmptyFoundationReceipt.into())
         }
         "tests_executed" => validate_tests_report(details).map(|_| ()),
         _ => Ok(()),
@@ -494,44 +746,40 @@ fn validate_tests_report(value: &Value) -> io::Result<bool> {
     let passed = value
         .get("passed")
         .and_then(Value::as_bool)
-        .ok_or_else(|| invalid("tests summary requires boolean passed field"))?;
+        .ok_or(EventsError::TestsRequiresPassed)?;
     let unit = value
         .get("unit_tests")
         .and_then(Value::as_u64)
-        .ok_or_else(|| invalid("tests summary requires integer unit_tests field"))?;
+        .ok_or(EventsError::TestsRequiresUnitCount)?;
     let prop = value
         .get("property_tests")
         .and_then(Value::as_u64)
-        .ok_or_else(|| invalid("tests summary requires integer property_tests field"))?;
+        .ok_or(EventsError::TestsRequiresPropertyCount)?;
     let missing = value
         .get("missing")
         .and_then(Value::as_array)
-        .ok_or_else(|| invalid("tests summary requires missing array"))?;
+        .ok_or(EventsError::TestsRequiresMissing)?;
     if missing
         .iter()
         .any(|entry| entry.as_str().is_none_or(|text| text.trim().is_empty()))
     {
-        return Err(invalid("tests missing entries must be nonblank strings"));
+        return Err(EventsError::TestsMissingEntryInvalid.into());
     }
     let failures = value
         .get("failures")
         .and_then(Value::as_array)
-        .ok_or_else(|| invalid("tests summary requires failures array"))?;
+        .ok_or(EventsError::TestsRequiresFailures)?;
     if failures
         .iter()
         .any(|entry| entry.as_object().is_none_or(serde_json::Map::is_empty))
     {
-        return Err(invalid("tests failure entries must be nonempty objects"));
+        return Err(EventsError::TestsFailureEntryInvalid.into());
     }
     if passed != (missing.is_empty() && failures.is_empty()) {
-        return Err(invalid(
-            "tests passed flag disagrees with missing/failures entries",
-        ));
+        return Err(EventsError::TestsPassedDisagrees.into());
     }
     if passed && (unit == 0 || prop == 0) {
-        return Err(invalid(
-            "passing tests summary requires positive unit and property counts",
-        ));
+        return Err(EventsError::PassingTestsMissingCounts.into());
     }
     Ok(passed)
 }
@@ -545,9 +793,7 @@ fn has_valid_skipped(fields: &serde_json::Map<String, Value>) -> io::Result<bool
     let Some(entry) = fields.get("skipped") else {
         return Ok(false);
     };
-    let items = entry
-        .as_array()
-        .ok_or_else(|| invalid("skipped must be an array"))?;
+    let items = entry.as_array().ok_or(EventsError::SkippedNotArray)?;
     for item in items {
         if item
             .get("path")
@@ -558,7 +804,7 @@ fn has_valid_skipped(fields: &serde_json::Map<String, Value>) -> io::Result<bool
                 .and_then(Value::as_str)
                 .is_none_or(|reason| reason.trim().is_empty())
         {
-            return Err(invalid("skipped entry requires nonblank path and reason"));
+            return Err(EventsError::SkippedEntryInvalid.into());
         }
     }
     Ok(!items.is_empty())
@@ -578,9 +824,7 @@ fn has_valid_zero_mutants(
     let Some(entry) = fields.get("zero_mutant_functions") else {
         return Ok(false);
     };
-    let items = entry
-        .as_array()
-        .ok_or_else(|| invalid("zero_mutant_functions must be an array"))?;
+    let items = entry.as_array().ok_or(EventsError::ZeroMutantsNotArray)?;
     let mut mutant_keys = Vec::new();
     if !items.is_empty() {
         for row in mutants {
@@ -590,11 +834,10 @@ fn has_valid_zero_mutants(
             let file = raw_file
                 .as_str()
                 .filter(|path| !path.trim().is_empty())
-                .ok_or_else(|| invalid("mutant row file must be a canonical relative source path"))
+                .ok_or(EventsError::MutantRowFileInvalid)
                 .and_then(|path| {
-                    SourcePath::try_new(path.to_owned()).map_err(|_err| {
-                        invalid("mutant row file must be a canonical relative source path")
-                    })
+                    SourcePath::try_new(path.to_owned())
+                        .map_err(|_err| EventsError::MutantRowFileInvalid)
                 })?;
             if let Some(function) = row.get("function").and_then(Value::as_str) {
                 mutant_keys.push((file, function));
@@ -607,9 +850,7 @@ fn has_valid_zero_mutants(
             .and_then(Value::as_str)
             .filter(|name| !name.trim().is_empty())
         else {
-            return Err(invalid(
-                "zero_mutant_functions entry requires nonblank function, file, and reason",
-            ));
+            return Err(EventsError::ZeroMutantsEntryInvalid.into());
         };
         let Some(file) = item
             .get("file")
@@ -617,26 +858,20 @@ fn has_valid_zero_mutants(
             .filter(|path| !path.trim().is_empty())
             .and_then(|path| SourcePath::try_new(path.to_owned()).ok())
         else {
-            return Err(invalid(
-                "zero_mutant_functions entry requires nonblank function, file, and reason",
-            ));
+            return Err(EventsError::ZeroMutantsEntryInvalid.into());
         };
         if item
             .get("reason")
             .and_then(Value::as_str)
             .is_none_or(|reason| reason.trim().is_empty())
         {
-            return Err(invalid(
-                "zero_mutant_functions entry requires nonblank function, file, and reason",
-            ));
+            return Err(EventsError::ZeroMutantsEntryInvalid.into());
         }
         if mutant_keys
             .iter()
             .any(|key| key.0 == file && key.1 == function)
         {
-            return Err(invalid(
-                "function cannot appear in both mutants and zero_mutant_functions",
-            ));
+            return Err(EventsError::OverlappingMutantAndZeroMutant.into());
         }
     }
     Ok(!items.is_empty())
@@ -655,15 +890,13 @@ fn check_diagnostic(status: Status, fields: &serde_json::Map<String, Value>) -> 
                 .as_str()
                 .is_none_or(|message| message.trim().is_empty())
             {
-                return Err(invalid("report diagnostic must be a nonblank string"));
+                return Err(EventsError::ReportDiagnosticInvalid.into());
             }
             true
         }
     };
     if !status.permits_diagnostic(diagnosed) {
-        return Err(invalid(
-            "reported status disagrees with the presence of a diagnostic",
-        ));
+        return Err(EventsError::StatusDisagreesWithDiagnostic.into());
     }
     Ok(())
 }
@@ -672,19 +905,14 @@ fn check_diagnostic(status: Status, fields: &serde_json::Map<String, Value>) -> 
 fn foundation_checks(value: &Value) -> io::Result<&[Value]> {
     let checks = value
         .as_array()
-        .ok_or_else(|| invalid("invalid foundation check list"))?;
+        .ok_or(EventsError::InvalidFoundationCheckList)?;
     if checks
         .iter()
         .any(|check| check.as_str().is_none_or(|name| name.trim().is_empty()))
     {
-        return Err(invalid("invalid foundation check name"));
+        return Err(EventsError::InvalidFoundationCheckName.into());
     }
     Ok(checks)
-}
-
-/// Marks an inconsistent event stream or a malformed report.
-fn invalid(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
 /// Uses the directory name as the shared parent/child run identity.
@@ -693,7 +921,7 @@ fn run_name(directory: &Path) -> io::Result<&str> {
         .file_name()
         .and_then(|name| name.to_str())
         .filter(|name| !name.trim().is_empty())
-        .ok_or_else(|| invalid("run directory needs a nonempty UTF-8 name"))
+        .ok_or_else(|| EventsError::RunDirectoryNameInvalid.into())
 }
 
 #[expect(
@@ -731,7 +959,7 @@ impl Journal {
     pub fn open(run_dir: &Path, expected_tree: &GitTreeId) -> io::Result<Self> {
         let (journal, _file) = Self::open_locked(run_dir)?;
         if &journal.identity.working_tree != expected_tree {
-            return Err(invalid("journal source differs from the expected tree"));
+            return Err(EventsError::JournalSourceDiffers.into());
         }
         Ok(journal)
     }
@@ -753,7 +981,7 @@ impl Journal {
             || entry.mutant.is_some()
             || !entry.details.is_null()
         {
-            return Err(invalid("invalid run header"));
+            return Err(EventsError::InvalidRunHeader.into());
         }
         Ok((
             Self {
@@ -837,7 +1065,7 @@ impl Journal {
         {
             Ok(())
         } else {
-            Err(invalid("inconsistent journal sequence or identity"))
+            Err(EventsError::InconsistentSequenceOrIdentity.into())
         }
     }
 
@@ -860,43 +1088,43 @@ impl Journal {
         while reader.read_line(&mut line)? != 0 {
             let entry = decode_entry(&line)?;
             if entry.sequence != expected {
-                return Err(invalid("noncontiguous journal sequence"));
+                return Err(EventsError::NoncontiguousSequence.into());
             }
             self.check_entry(&entry, expected == 0)?;
             if terminal.is_some() {
-                return Err(invalid("activity followed a terminal event"));
+                return Err(EventsError::ActivityFollowedTerminal.into());
             }
             match entry.kind.as_str() {
                 "mutant_result" => {
                     let id = entry
                         .mutant
                         .as_ref()
-                        .ok_or_else(|| invalid("result missing mutant ID"))?;
+                        .ok_or(EventsError::ResultMissingMutantId)?;
                     if proposed.is_some()
                         || entry.details.get("id").and_then(Value::as_str)
                             != Some(id.as_inner().as_str())
                     {
-                        return Err(invalid("unexpected or mismatched projected mutant"));
+                        return Err(EventsError::UnexpectedProjectedMutant.into());
                     }
                     mutants.push(entry.details);
                 }
                 "run_finished" => {
                     let mut summary = entry.details;
                     if proposed.is_some() || entry.mutant.is_some() {
-                        return Err(invalid("unexpected terminal event"));
+                        return Err(EventsError::UnexpectedTerminalEvent.into());
                     }
                     let existing = summary
                         .as_object_mut()
-                        .ok_or_else(|| invalid("malformed run summary"))?
+                        .ok_or(EventsError::MalformedRunSummary)?
                         .insert("mutants".to_owned(), Value::Array(mem::take(&mut mutants)));
                     if existing.is_some() {
-                        return Err(invalid("terminal summary cannot replace projected mutants"));
+                        return Err(EventsError::TerminalSummaryHasMutants.into());
                     }
                     terminal = Some(summary);
                 }
                 _ => {
                     if !mutants.is_empty() {
-                        return Err(invalid("activity followed projected results"));
+                        return Err(EventsError::ActivityFollowedProjectedResults.into());
                     }
                     receipts.observe(entry)?;
                 }
@@ -905,10 +1133,10 @@ impl Journal {
             line.clear();
         }
         if expected == 0 {
-            return Err(invalid("missing journal header"));
+            return Err(EventsError::MissingJournalHeader.into());
         }
         if !mutants.is_empty() {
-            return Err(invalid("interrupted terminal projection"));
+            return Err(EventsError::InterruptedTerminalProjection.into());
         }
         match (proposed, terminal.as_ref()) {
             (Some(report), _) => receipts.confirm(report)?,
@@ -933,10 +1161,10 @@ impl Journal {
         for row in rows {
             let mutant = Observation::deserialize(row)?;
             if !seen.insert(mutant.id.clone()) {
-                return Err(invalid("missing or duplicated mutation identity"));
+                return Err(EventsError::MissingOrDuplicateMutationId.into());
             }
             if mutant.closed != mutant.evidence.closed() {
-                return Err(invalid("mutation closure disagrees with its evidence"));
+                return Err(EventsError::MutationClosureDisagrees.into());
             }
             check_labels(row, mutant.evidence)?;
             if !mutant.closed {
@@ -951,44 +1179,42 @@ impl Journal {
     fn check_report<'run>(&self, value: &'run Value) -> io::Result<Report<'run>> {
         use serde::Deserialize as _;
 
-        let fields = value
-            .as_object()
-            .ok_or_else(|| invalid("report must be an object"))?;
+        let fields = value.as_object().ok_or(EventsError::ReportNotObject)?;
         if fields.get("working_tree").and_then(Value::as_str)
             != Some(self.identity.working_tree.as_inner())
         {
-            return Err(invalid("report source differs from the journal"));
+            return Err(EventsError::ReportSourceDiffers.into());
         }
         let selection = fields
             .get("selection")
             .and_then(Value::as_str)
-            .ok_or_else(|| invalid("missing report selection"))?;
+            .ok_or(EventsError::MissingReportSelection)?;
         let status = Status::deserialize(
             fields
                 .get("status")
-                .ok_or_else(|| invalid("missing report status"))?,
+                .ok_or(EventsError::MissingReportStatus)?,
         )?;
         check_diagnostic(status, fields)?;
         // Git accepts refs composed of non-ASCII whitespace. A rejected ref must still be journaled.
         if matches!(status, Status::Passed | Status::Survived | Status::Failed)
             && selection.trim_ascii().is_empty()
         {
-            return Err(invalid("completed report has an empty selection"));
+            return Err(EventsError::CompletedReportEmptySelection.into());
         }
         let rows = fields
             .get("mutants")
             .and_then(Value::as_array)
-            .ok_or_else(|| invalid("report requires a mutants array"))?;
+            .ok_or(EventsError::ReportRequiresMutantsArray)?;
         let checks = foundation_checks(
             fields
                 .get("foundation_checks")
-                .ok_or_else(|| invalid("missing foundation checks"))?,
+                .ok_or(EventsError::MissingFoundationChecks)?,
         )?;
         let coverage_rows = match fields.get("coverage") {
             Some(entry) => Some(
                 entry
                     .as_array()
-                    .ok_or_else(|| invalid("coverage must be an array"))?
+                    .ok_or(EventsError::CoverageNotArray)?
                     .as_slice(),
             ),
             None => None,
@@ -999,9 +1225,7 @@ impl Journal {
         let has_skipped = has_valid_skipped(fields)?;
         let has_zero_mutants = has_valid_zero_mutants(fields, rows)?;
         if tests_report.is_some() && (!rows.is_empty() || has_coverage || has_zero_mutants) {
-            return Err(invalid(
-                "aggregate tests report cannot be combined with coverage or mutation evidence",
-            ));
+            return Err(EventsError::CombinedTestsAndVerificationEvidence.into());
         }
         let mut has_open = false;
         if let Some(items) = coverage_rows {
@@ -1009,7 +1233,7 @@ impl Journal {
                 let passed = item
                     .get("passed")
                     .and_then(Value::as_bool)
-                    .ok_or_else(|| invalid("coverage row missing boolean passed field"))?;
+                    .ok_or(EventsError::CoverageRowMissingPassed)?;
                 if !passed {
                     has_open = true;
                 }
@@ -1032,9 +1256,7 @@ impl Journal {
             EvidenceSummary::Closed
         };
         if !status.permits(summary) {
-            return Err(invalid(
-                "reported status disagrees with the recorded evidence",
-            ));
+            return Err(EventsError::StatusDisagreesWithEvidence.into());
         }
         Ok(Report {
             status,
@@ -1059,7 +1281,7 @@ impl Journal {
         let (offset, tail) = last_entry(&mut file, length)?;
         self.check_entry(&tail, offset == 0)?;
         if matches!(tail.kind.as_str(), "run_finished" | "mutant_result") {
-            return Err(invalid("run already finishing or finished"));
+            return Err(EventsError::RunAlreadyFinished.into());
         }
         if offset != 0 {
             let (previous_offset, previous) = last_entry(&mut file, offset)?;
@@ -1067,9 +1289,7 @@ impl Journal {
             if matches!(previous.kind.as_str(), "run_finished" | "mutant_result")
                 || tail.sequence != next(previous.sequence)?
             {
-                return Err(invalid(
-                    "journal tail follows a terminal or discontinuous record",
-                ));
+                return Err(EventsError::JournalTailCorrupt.into());
             }
             if previous_offset != 0 {
                 file.rewind()?;
@@ -1112,7 +1332,7 @@ impl Journal {
 fn next(sequence: u64) -> io::Result<u64> {
     sequence
         .checked_add(1)
-        .ok_or_else(|| invalid("journal sequence exhausted"))
+        .ok_or_else(|| EventsError::JournalSequenceExhausted.into())
 }
 
 /// Return the last complete entry and its byte offset in the specified file prefix.
@@ -1120,12 +1340,12 @@ fn last_entry(file: &mut File, len: u64) -> io::Result<(u64, Entry)> {
     use core::num::NonZeroU64;
     use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom};
 
-    let mut end = len.checked_sub(1).ok_or_else(|| invalid("empty journal"))?;
+    let mut end = len.checked_sub(1).ok_or(EventsError::EmptyJournal)?;
     file.seek(SeekFrom::Start(end))?;
     let mut delimiter = [0];
     file.read_exact(&mut delimiter)?;
     if delimiter != *b"\n" {
-        return Err(invalid("truncated journal entry"));
+        return Err(EventsError::TruncatedEntry.into());
     }
     let mut buf = [0; 512];
     while let Some(remaining) = NonZeroU64::new(end) {
@@ -1135,14 +1355,14 @@ fn last_entry(file: &mut File, len: u64) -> io::Result<(u64, Entry)> {
         let block_len = usize::try_from(width).map_err(io::Error::other)?;
         let block = buf
             .get_mut(..block_len)
-            .ok_or_else(|| invalid("invalid block length"))?;
+            .ok_or(EventsError::InvalidBlockLength)?;
         file.read_exact(block)?;
         if let Some(pos) = block.iter().rposition(|byte| *byte == b'\n') {
             let found = u64::try_from(pos).map_err(io::Error::other)?;
             end = start
                 .checked_add(found)
                 .and_then(|offset| offset.checked_add(1))
-                .ok_or_else(|| invalid("offset overflow"))?;
+                .ok_or(EventsError::OffsetOverflow)?;
             break;
         }
         end = start;

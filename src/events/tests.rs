@@ -20,6 +20,33 @@
     reason = "the JSON fixture encodes signed integers"
 )]
 
+mod io {
+    mod error {
+        mod from {
+            mod events_error {
+                use super::super::super::super::super::EventsError;
+                use std::io;
+
+                #[test]
+                fn wraps_events_error_variants_as_invalid_data_io_errors() {
+                    for variant in [
+                        EventsError::SkippedNotArray,
+                        EventsError::TestsPassedDisagrees,
+                        EventsError::MutationClosureDisagrees,
+                        EventsError::MutantRowFileInvalid,
+                        EventsError::TruncatedEntry,
+                    ] {
+                        let expected = variant.to_string();
+                        let converted = io::Error::from(variant);
+                        assert_eq!(converted.kind(), io::ErrorKind::InvalidData);
+                        assert_eq!(converted.to_string(), expected);
+                    }
+                }
+            }
+        }
+    }
+}
+
 mod journal {
 
     mod debug {
